@@ -1,4 +1,10 @@
 const SVG_NS = "http://www.w3.org/2000/svg";
+const SCENE_PADDING = 420;
+const EXTERNAL_REF_MAX_SIZE = 680;
+const EXTERNAL_REF_MIN_SIZE = 36;
+
+
+
 
 const TYPE_META = {
   edit: { name: "编辑", shape: "none" },
@@ -16,11 +22,13 @@ const TRANSFORM_META = {
 };
 
 const LAYERS = [
-  { id: "land", name: "大陆层" },
-  { id: "mountain", name: "山体层" },
-  { id: "water", name: "水域层" },
-  { id: "route", name: "路线层" },
+  { id: "land", name: "大陆层", color: "#2b1b12" },
+  { id: "mountain", name: "山体层", color: "#6e6750" },
+  { id: "water", name: "水域层", color: "#4e8eb7" },
+  { id: "route", name: "路线层", color: "#b1aaa5" },
 ];
+
+
 
 const inputs = {
   mapWidth: document.getElementById("mapWidth"),
@@ -29,27 +37,31 @@ const inputs = {
   gridLineWidth: document.getElementById("gridLineWidth"),
 };
 
-
 const editorSvg = document.getElementById("editorSvg");
-const canvasScroll = document.getElementById("canvasScroll");
-const refImageLayer = document.getElementById("refImageLayer");
+const sceneRoot = document.getElementById("sceneRoot");
+const externalRefLayer = document.getElementById("externalRefLayer");
+const mapRoot = document.getElementById("mapRoot");
+const mapBackgroundLayer = document.getElementById("mapBackgroundLayer");
 const gridLayer = document.getElementById("gridLayer");
 const objectLayer = document.getElementById("objectLayer");
 const overlayLayer = document.getElementById("overlayLayer");
+const sceneOverlayLayer = document.getElementById("sceneOverlayLayer");
+const canvasScroll = document.getElementById("canvasScroll");
 const canvasMeta = document.getElementById("canvasMeta");
 const statusPill = document.getElementById("statusPill");
 const propertyPanel = document.getElementById("propertyPanel");
 const layerPanel = document.getElementById("layerPanel");
 const undoBtn = document.getElementById("undoBtn");
 const exportBtn = document.getElementById("exportBtn");
-const importRefBtn = document.getElementById("importRefBtn");
-const refImageInput = document.getElementById("refImageInput");
+const importMapBackgroundBtn = document.getElementById("importMapBackgroundBtn");
+const mapBackgroundInput = document.getElementById("mapBackgroundInput");
+const importExternalRefBtn = document.getElementById("importExternalRefBtn");
+const externalRefInput = document.getElementById("externalRefInput");
 const finishDrawBtn = document.getElementById("finishDrawBtn");
 const applySettingsBtn = document.getElementById("applySettingsBtn");
 const toolButtons = Array.from(document.querySelectorAll(".tool-btn"));
 const transformButtons = Array.from(document.querySelectorAll(".transform-btn"));
 
-// 右键菜单 & 优化面板 DOM
 const contextMenu = document.getElementById("contextMenu");
 const optimizePanel = document.getElementById("optimizePanel");
 const optimizeTolerance = document.getElementById("optimizeTolerance");
@@ -59,10 +71,6 @@ const optimizeApplyBtn = document.getElementById("optimizeApplyBtn");
 const optimizeCancelBtn = document.getElementById("optimizeCancelBtn");
 const closeOptimizeBtn = document.getElementById("closeOptimizeBtn");
 
-let contextMenuTarget = null; // 右键目标对象
-let contextMenuPoint = null;  // 右键位置
-
-// 元素库面板 DOM
 const artLibPanel = document.getElementById("artLibPanel");
 const toggleArtPanelBtn = document.getElementById("toggleArtPanelBtn");
 const closeArtPanelBtn = document.getElementById("closeArtPanelBtn");
@@ -72,7 +80,11 @@ const mainImportLibBtn = document.getElementById("mainImportLibBtn");
 const mainImportLibInput = document.getElementById("mainImportLibInput");
 const ART_STORAGE_KEY = "art-library-elements";
 
+let contextMenuTarget = null;
+let contextMenuPoint = null;
 let objectSeed = 1;
+let externalRefSeed = 1;
+let externalGroupSeed = 1;
 let pointerState = null;
 let suppressNextCanvasClick = false;
 
@@ -88,6 +100,7 @@ const state = {
   transformMode: "move",
   selectedObjectIds: [],
   selectedPointKeys: [],
+  selectedExternalRefIds: [],
   draft: {
     points: [],
     cursor: null,
@@ -101,15 +114,29 @@ const state = {
     q: false,
   },
   marquee: null,
+  externalMarquee: null,
   view: {
     zoom: 1,
+    initialized: false,
   },
-  layers: Object.fromEntries(LAYERS.map((layer, index) => [layer.id, { ...layer, visible: true, order: index }])),
-  refImage: {
+  scene: {
+    padding: SCENE_PADDING,
+    mapOrigin: { x: 0, y: 0 },
+    offset: { x: 0, y: 0 },
+    bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+  },
+
+
+  layers: Object.fromEntries(LAYERS.map((layer, index) => [layer.id, { ...layer, visible: true, order: index, color: layer.color }])),
+
+  mapBackground: {
     dataUrl: null,
     opacity: 0.3,
+    name: "绘制区域底图",
   },
   objects: [],
+  externalRefs: [],
+  externalRefGroups: [],
   history: [],
 };
 
@@ -131,6 +158,13 @@ function deepClone(data) {
   return JSON.parse(JSON.stringify(data));
 }
 
+function roundPoint(point) {
+  return {
+    x: Number(point.x.toFixed(2)),
+    y: Number(point.y.toFixed(2)),
+  };
+}
+
 function rgba(hex, alpha) {
   const pure = hex.replace("#", "");
   const fullHex = pure.length === 3 ? pure.split("").map((char) => char + char).join("") : pure;
@@ -149,12 +183,7 @@ function shiftColor(hex, amount) {
   const r = adjust((intValue >> 16) & 255);
   const g = adjust((intValue >> 8) & 255);
   const b = adjust(intValue & 255);
-  return {
-    r,
-    g,
-    b,
-    css: `rgb(${r}, ${g}, ${b})`,
-  };
+  return { r, g, b, css: `rgb(${r}, ${g}, ${b})` };
 }
 
 function escapeHtml(value) {
@@ -166,6 +195,10 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
+function makeId(prefix, seed) {
+  return `${prefix}-${seed}`;
+}
+
 function getGridMetrics(config = state.config) {
   const mapWidth = Math.max(100, Number(config.mapWidth) || 1500);
   const mapHeight = Math.max(100, Number(config.mapHeight) || 1500);
@@ -173,7 +206,6 @@ function getGridMetrics(config = state.config) {
   const pixelsPerUnit = clamp(Number(config.pixelsPerUnit) || 0.56, 0.1, 4);
   const cols = Math.max(1, Math.ceil(mapWidth / gridSize));
   const rows = Math.max(1, Math.ceil(mapHeight / gridSize));
-
   return { mapWidth, mapHeight, gridSize, pixelsPerUnit, cols, rows };
 }
 
@@ -185,32 +217,19 @@ function getCanvasPixelSize(config = state.config) {
   };
 }
 
+function getOrderedLayers() {
+  return LAYERS.map((layer) => state.layers[layer.id])
+    .filter(Boolean)
+    .sort((a, b) => a.order - b.order);
+}
+
+
 function clampPoint(point) {
   const { width, height } = getCanvasPixelSize();
   return {
     x: clamp(Number(point.x) || 0, 0, width),
     y: clamp(Number(point.y) || 0, 0, height),
   };
-}
-
-function roundPoint(point) {
-  return {
-    x: Number(point.x.toFixed(2)),
-    y: Number(point.y.toFixed(2)),
-  };
-}
-
-function getSvgPoint(event) {
-  const ctm = editorSvg.getScreenCTM();
-  if (!ctm) {
-    return { x: 0, y: 0 };
-  }
-
-  const svgPoint = editorSvg.createSVGPoint();
-  svgPoint.x = event.clientX;
-  svgPoint.y = event.clientY;
-  const point = svgPoint.matrixTransform(ctm.inverse());
-  return clampPoint(point);
 }
 
 function pointDistance(a, b) {
@@ -268,14 +287,11 @@ function computeCenter(points) {
     return { x: 0, y: 0 };
   }
 
-  const total = points.reduce(
-    (accumulator, point) => {
-      accumulator.x += point.x;
-      accumulator.y += point.y;
-      return accumulator;
-    },
-    { x: 0, y: 0 }
-  );
+  const total = points.reduce((accumulator, point) => {
+    accumulator.x += point.x;
+    accumulator.y += point.y;
+    return accumulator;
+  }, { x: 0, y: 0 });
 
   return {
     x: total.x / points.length,
@@ -288,21 +304,17 @@ function rotatePoint(point, center, angle) {
   const sin = Math.sin(angle);
   const dx = point.x - center.x;
   const dy = point.y - center.y;
-  return roundPoint(
-    clampPoint({
-      x: center.x + dx * cos - dy * sin,
-      y: center.y + dx * sin + dy * cos,
-    })
-  );
+  return roundPoint(clampPoint({
+    x: center.x + dx * cos - dy * sin,
+    y: center.y + dx * sin + dy * cos,
+  }));
 }
 
 function scalePoint(point, center, scale) {
-  return roundPoint(
-    clampPoint({
-      x: center.x + (point.x - center.x) * scale,
-      y: center.y + (point.y - center.y) * scale,
-    })
-  );
+  return roundPoint(clampPoint({
+    x: center.x + (point.x - center.x) * scale,
+    y: center.y + (point.y - center.y) * scale,
+  }));
 }
 
 function pointsToAttribute(points) {
@@ -320,16 +332,62 @@ function projectPointToSegment(point, start, end) {
 
   const rawT = ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared;
   const t = clamp(rawT, 0, 1);
-  const projection = {
-    x: start.x + dx * t,
-    y: start.y + dy * t,
-  };
+  const projection = { x: start.x + dx * t, y: start.y + dy * t };
+  return { distance: pointDistance(point, projection), projection, t };
+}
 
+function sceneToViewPoint(scenePoint) {
   return {
-    distance: pointDistance(point, projection),
-    projection,
-    t,
+    x: scenePoint.x + state.scene.offset.x,
+    y: scenePoint.y + state.scene.offset.y,
   };
+}
+
+function viewToScenePoint(point) {
+  return {
+    x: point.x - state.scene.offset.x,
+    y: point.y - state.scene.offset.y,
+  };
+}
+
+function mapToScenePoint(mapPoint) {
+  return {
+    x: state.scene.mapOrigin.x + mapPoint.x,
+    y: state.scene.mapOrigin.y + mapPoint.y,
+  };
+}
+
+function sceneToMapPoint(scenePoint) {
+  return {
+    x: scenePoint.x - state.scene.mapOrigin.x,
+    y: scenePoint.y - state.scene.mapOrigin.y,
+  };
+}
+
+function getScenePoint(event) {
+  const ctm = editorSvg.getScreenCTM();
+  if (!ctm) {
+    return { x: 0, y: 0 };
+  }
+  const svgPoint = editorSvg.createSVGPoint();
+  svgPoint.x = event.clientX;
+  svgPoint.y = event.clientY;
+  const point = svgPoint.matrixTransform(ctm.inverse());
+  return viewToScenePoint(point);
+}
+
+function getSvgPoint(event) {
+  return clampPoint(sceneToMapPoint(getScenePoint(event)));
+}
+
+function getMapRectInScene() {
+  const { width, height } = getCanvasPixelSize();
+  return { x: state.scene.mapOrigin.x, y: state.scene.mapOrigin.y, width, height };
+}
+
+function isScenePointInsideMap(scenePoint) {
+  const mapRect = getMapRectInScene();
+  return scenePoint.x >= mapRect.x && scenePoint.x <= mapRect.x + mapRect.width && scenePoint.y >= mapRect.y && scenePoint.y <= mapRect.y + mapRect.height;
 }
 
 function makeObjectName(type) {
@@ -346,7 +404,6 @@ function parsePointKey(key) {
   if (dividerIndex <= 0) {
     return null;
   }
-
   return {
     objectId: key.slice(0, dividerIndex),
     pointIndex: Number(key.slice(dividerIndex + 1)),
@@ -357,19 +414,54 @@ function getObjectById(id) {
   return state.objects.find((item) => item.id === id) || null;
 }
 
+function getExternalRefById(id) {
+  return state.externalRefs.find((item) => item.id === id) || null;
+}
+
+function getExternalGroupById(id) {
+  return state.externalRefGroups.find((item) => item.id === id) || null;
+}
+
+function getExternalGroupMembers(groupId) {
+  return state.externalRefs.filter((ref) => ref.groupId === groupId);
+}
+
 function getSelectedObjects() {
   return state.selectedObjectIds.map((id) => getObjectById(id)).filter(Boolean);
+}
+
+function getSelectedExternalRefs() {
+  return state.selectedExternalRefIds.map((id) => getExternalRefById(id)).filter(Boolean);
 }
 
 function isSelected(id) {
   return state.selectedObjectIds.includes(id);
 }
 
+function isExternalSelected(id) {
+  return state.selectedExternalRefIds.includes(id);
+}
+
 function isPointSelected(key) {
   return state.selectedPointKeys.includes(key);
 }
 
+function clearMapSelection() {
+  state.selectedObjectIds = [];
+  state.selectedPointKeys = [];
+}
+
+function clearExternalSelection() {
+  state.selectedExternalRefIds = [];
+}
+
+function clearSelection() {
+  clearMapSelection();
+  clearExternalSelection();
+}
+
 function setSelectedIds(ids) {
+  clearExternalSelection();
   const next = Array.from(new Set(ids.filter((id) => getObjectById(id))));
   state.selectedObjectIds = next;
   state.selectedPointKeys = state.selectedPointKeys.filter((key) => {
@@ -383,6 +475,7 @@ function setSelectedIds(ids) {
 }
 
 function setSelectedPointKeys(keys) {
+  clearExternalSelection();
   const validKeys = [];
   const objectIds = new Set(state.selectedObjectIds);
 
@@ -408,9 +501,48 @@ function clearPointSelection() {
   state.selectedPointKeys = [];
 }
 
-function clearSelection() {
-  state.selectedObjectIds = [];
-  clearPointSelection();
+function setSelectedExternalRefIds(ids) {
+  clearMapSelection();
+  const expanded = new Set();
+  ids.forEach((id) => {
+    const ref = getExternalRefById(id);
+    if (!ref) {
+      return;
+    }
+    if (ref.groupId) {
+      getExternalGroupMembers(ref.groupId).forEach((member) => expanded.add(member.id));
+    } else {
+      expanded.add(ref.id);
+    }
+  });
+  state.selectedExternalRefIds = Array.from(expanded).filter((id) => getExternalRefById(id));
+}
+
+function getSelectedExternalGroupIds() {
+  const groupIds = getSelectedExternalRefs().map((ref) => ref.groupId).filter(Boolean);
+  return Array.from(new Set(groupIds));
+}
+
+function getSingleSelectedExternalGroup() {
+  const groupIds = getSelectedExternalGroupIds();
+  if (groupIds.length !== 1) {
+    return null;
+  }
+  const members = getExternalGroupMembers(groupIds[0]);
+  if (members.length !== state.selectedExternalRefIds.length) {
+    return null;
+  }
+  return getExternalGroupById(groupIds[0]);
+}
+
+function isWholeGroupSelected(groupId) {
+  const members = getExternalGroupMembers(groupId);
+  return members.length > 0 && members.every((member) => isExternalSelected(member.id));
+}
+
+function cleanupExternalGroups() {
+  const validGroupIds = new Set(state.externalRefs.map((ref) => ref.groupId).filter(Boolean));
+  state.externalRefGroups = state.externalRefGroups.filter((group) => validGroupIds.has(group.id));
 }
 
 function snapshotState() {
@@ -419,12 +551,19 @@ function snapshotState() {
     activeTool: state.activeTool,
     transformMode: state.transformMode,
     view: state.view,
+    scene: state.scene,
     layers: state.layers,
     objects: state.objects,
+    externalRefs: state.externalRefs,
+    externalRefGroups: state.externalRefGroups,
+    mapBackground: state.mapBackground,
     draftDefaults: state.draftDefaults,
     selectedObjectIds: state.selectedObjectIds,
     selectedPointKeys: state.selectedPointKeys,
+    selectedExternalRefIds: state.selectedExternalRefIds,
     objectSeed,
+    externalRefSeed,
+    externalGroupSeed,
   });
 }
 
@@ -432,15 +571,12 @@ function pushHistory() {
   const snapshot = snapshotState();
   const serialized = JSON.stringify(snapshot);
   const previous = state.history.length ? JSON.stringify(state.history[state.history.length - 1]) : "";
-
   if (serialized !== previous) {
     state.history.push(snapshot);
   }
-
   if (state.history.length > 80) {
     state.history.shift();
   }
-
   undoBtn.disabled = state.history.length <= 1;
 }
 
@@ -448,21 +584,30 @@ function restoreSnapshot(snapshot) {
   state.config = deepClone(snapshot.config);
   state.activeTool = snapshot.activeTool || "edit";
   state.transformMode = snapshot.transformMode || "move";
-  state.view = deepClone(snapshot.view || { zoom: 1 });
+  state.view = deepClone(snapshot.view || { zoom: 1, initialized: false });
+  state.scene = deepClone(snapshot.scene || { padding: { x: SCENE_PADDING, y: SCENE_PADDING }, mapOrigin: { x: 0, y: 0 }, offset: { x: 0, y: 0 }, bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 } });
+  state.scene.padding = normalizeScenePadding(state.scene.padding);
+
   state.layers = deepClone(snapshot.layers);
   state.objects = deepClone(snapshot.objects);
-  state.draftDefaults = deepClone(snapshot.draftDefaults);
+  state.externalRefs = deepClone(snapshot.externalRefs || []);
+  state.externalRefGroups = deepClone(snapshot.externalRefGroups || []);
+  state.mapBackground = deepClone(snapshot.mapBackground || { dataUrl: null, opacity: 0.3, name: "绘制区域底图" });
+  state.draftDefaults = deepClone(snapshot.draftDefaults || { height: 120 });
   setSelectedIds(snapshot.selectedObjectIds || []);
   setSelectedPointKeys(snapshot.selectedPointKeys || []);
-  objectSeed = snapshot.objectSeed;
+  setSelectedExternalRefIds(snapshot.selectedExternalRefIds || []);
+  objectSeed = snapshot.objectSeed || 1;
+  externalRefSeed = snapshot.externalRefSeed || 1;
+  externalGroupSeed = snapshot.externalGroupSeed || 1;
   state.draft.points = [];
   state.draft.cursor = null;
   state.marquee = null;
+  state.externalMarquee = null;
   pointerState = null;
   syncInputsFromState();
   renderAll();
 }
-
 
 function syncInputsFromState() {
   const metrics = getGridMetrics(state.config);
@@ -471,7 +616,6 @@ function syncInputsFromState() {
   inputs.gridSize.value = metrics.gridSize;
   inputs.gridLineWidth.value = state.config.gridLineWidth;
 }
-
 
 function getLayerName(layerId) {
   return state.layers[layerId]?.name || layerId;
@@ -483,7 +627,19 @@ function getSelectionSummary() {
   }
 
   if (pointerState?.type === "pan-canvas") {
-    return "正在平移画布";
+    return "正在平移场景";
+  }
+
+  const selectedExternalRefs = getSelectedExternalRefs();
+  if (selectedExternalRefs.length) {
+    const singleGroup = getSingleSelectedExternalGroup();
+    if (singleGroup) {
+      return `外图组 · ${singleGroup.name} · ${selectedExternalRefs.length} 张图 · W移动 / R缩放`;
+    }
+    if (selectedExternalRefs.length === 1) {
+      return `外部参考图 · ${selectedExternalRefs[0].name} · W移动 / R缩放`;
+    }
+    return `外部参考图 · 已选 ${selectedExternalRefs.length} 张 · Alt+G 打组或解组`;
   }
 
   if (state.modifiers.alt && state.activeTool === "edit") {
@@ -494,20 +650,16 @@ function getSelectionSummary() {
     if (state.selectedPointKeys.length > 1) {
       return `编辑模式 · 已选 ${state.selectedPointKeys.length} 个点 · ${TRANSFORM_META[state.transformMode].name}`;
     }
-
     if (state.selectedPointKeys.length === 1) {
       return `编辑模式 · 已选 1 个点 · ${TRANSFORM_META[state.transformMode].name}`;
     }
-
     if (state.selectedObjectIds.length > 1) {
       return `编辑模式 · 已选 ${state.selectedObjectIds.length} 个对象 · ${TRANSFORM_META[state.transformMode].name}`;
     }
-
     if (state.selectedObjectIds.length === 1) {
       const selected = getSelectedObjects()[0];
       return selected ? `编辑模式 · ${selected.name} · ${TRANSFORM_META[state.transformMode].name}` : "当前工具：编辑";
     }
-
     return `编辑模式 · ${TRANSFORM_META[state.transformMode].name}`;
   }
 
@@ -516,7 +668,6 @@ function getSelectionSummary() {
 
 function setStatus(message, temporary = false) {
   statusPill.textContent = message;
-
   if (temporary) {
     clearTimeout(setStatus.timer);
     setStatus.timer = setTimeout(() => {
@@ -534,14 +685,8 @@ function getShapeStyle(object) {
   const mountainShade = shiftColor(object.color, -45 - emphasis * 24);
 
   if (object.type === "land") {
-    return {
-      fill: rgba(object.color, 0.9),
-      stroke: dark42,
-      strokeWidth: 2 + emphasis,
-      dasharray: "",
-    };
+    return { fill: rgba(object.color, 0.9), stroke: dark42, strokeWidth: 2 + emphasis, dasharray: "" };
   }
-
   if (object.type === "mountain") {
     return {
       fill: `rgba(${mountainShade.r}, ${mountainShade.g}, ${mountainShade.b}, 0.94)`,
@@ -550,80 +695,142 @@ function getShapeStyle(object) {
       dasharray: "",
     };
   }
-
   if (object.type === "lake") {
-    return {
-      fill: rgba(object.color, 0.72),
-      stroke: dark44,
-      strokeWidth: 2 + emphasis * 0.8,
-      dasharray: "",
-    };
+    return { fill: rgba(object.color, 0.72), stroke: dark44, strokeWidth: 2 + emphasis * 0.8, dasharray: "" };
   }
-
   if (object.type === "river") {
-    return {
-      fill: "none",
-      stroke: object.color,
-      strokeWidth: 3 + heightValue / 120,
-      dasharray: "",
-    };
+    return { fill: "none", stroke: object.color, strokeWidth: 3 + heightValue / 120, dasharray: "" };
   }
+  return { fill: "none", stroke: object.color, strokeWidth: 2.6 + heightValue / 160, dasharray: "10 8" };
+}
 
+function normalizeScenePadding(padding = state.scene.padding) {
+  if (typeof padding === "number") {
+    return { x: padding, y: padding };
+  }
   return {
-    fill: "none",
-    stroke: object.color,
-    strokeWidth: 2.6 + heightValue / 160,
-    dasharray: "10 8",
+    x: Math.max(0, Number(padding?.x) || SCENE_PADDING),
+    y: Math.max(0, Number(padding?.y) || SCENE_PADDING),
   };
 }
 
-function renderCanvasMeta() {
-  const { width, height } = getCanvasPixelSize();
-  const metrics = getGridMetrics(state.config);
-  const zoomPercent = Math.round(state.view.zoom * 100);
-  editorSvg.setAttribute("viewBox", `0 0 ${width} ${height}`);
-  editorSvg.setAttribute("width", width);
-  editorSvg.setAttribute("height", height);
-  editorSvg.style.width = `${Math.round(width * state.view.zoom)}px`;
-  editorSvg.style.height = `${Math.round(height * state.view.zoom)}px`;
-  canvasMeta.textContent = `${metrics.mapWidth} × ${metrics.mapHeight} 地图单位 · 格子大小 ${metrics.gridSize} · 视图缩放 ${zoomPercent}%`;
+function getMapCenterInScene() {
+  const mapRect = getMapRectInScene();
+  return {
+    x: mapRect.x + mapRect.width / 2,
+    y: mapRect.y + mapRect.height / 2,
+  };
 }
 
-function renderRefImage() {
-  refImageLayer.innerHTML = "";
+function computeSceneBounds(scenePadding = state.scene.padding) {
+  const { x: paddingX, y: paddingY } = normalizeScenePadding(scenePadding);
+  const mapRect = getMapRectInScene();
+  const mapCenter = getMapCenterInScene();
+  let halfWidth = mapRect.width / 2 + paddingX;
+  let halfHeight = mapRect.height / 2 + paddingY;
+
+  state.externalRefs.forEach((ref) => {
+    halfWidth = Math.max(
+      halfWidth,
+      Math.abs(ref.x - paddingX - mapCenter.x),
+      Math.abs(ref.x + ref.width + paddingX - mapCenter.x),
+    );
+    halfHeight = Math.max(
+      halfHeight,
+      Math.abs(ref.y - paddingY - mapCenter.y),
+      Math.abs(ref.y + ref.height + paddingY - mapCenter.y),
+    );
+  });
+
+  return {
+    minX: Math.floor(mapCenter.x - halfWidth),
+    minY: Math.floor(mapCenter.y - halfHeight),
+    maxX: Math.ceil(mapCenter.x + halfWidth),
+    maxY: Math.ceil(mapCenter.y + halfHeight),
+  };
+}
+
+function centerViewportOnScenePoint(scenePoint) {
+  const viewPoint = sceneToViewPoint(scenePoint);
+  canvasScroll.scrollLeft = Math.max(0, Math.round(viewPoint.x * state.view.zoom - canvasScroll.clientWidth / 2));
+  canvasScroll.scrollTop = Math.max(0, Math.round(viewPoint.y * state.view.zoom - canvasScroll.clientHeight / 2));
+}
+
+function centerViewportOnMap() {
+  requestAnimationFrame(() => {
+    centerViewportOnScenePoint(getMapCenterInScene());
+  });
+}
+
+function renderCanvasMeta({ preserveView = false } = {}) {
+  const previousOffset = { ...state.scene.offset };
+  const bounds = computeSceneBounds();
+  const sceneWidth = Math.max(1, bounds.maxX - bounds.minX);
+  const sceneHeight = Math.max(1, bounds.maxY - bounds.minY);
+  const nextOffset = { x: -bounds.minX, y: -bounds.minY };
+  const zoomPercent = Math.round(state.view.zoom * 100);
+  const metrics = getGridMetrics(state.config);
+
+  state.scene.bounds = bounds;
+  state.scene.offset = nextOffset;
+
+
+  sceneRoot.setAttribute("transform", `translate(${nextOffset.x} ${nextOffset.y})`);
+
+  mapRoot.setAttribute("transform", `translate(${state.scene.mapOrigin.x} ${state.scene.mapOrigin.y})`);
+  editorSvg.setAttribute("viewBox", `0 0 ${sceneWidth} ${sceneHeight}`);
+  editorSvg.setAttribute("width", sceneWidth);
+  editorSvg.setAttribute("height", sceneHeight);
+  editorSvg.style.width = `${Math.round(sceneWidth * state.view.zoom)}px`;
+  editorSvg.style.height = `${Math.round(sceneHeight * state.view.zoom)}px`;
+
+  if (preserveView) {
+    canvasScroll.scrollLeft += (nextOffset.x - previousOffset.x) * state.view.zoom;
+    canvasScroll.scrollTop += (nextOffset.y - previousOffset.y) * state.view.zoom;
+  }
+
+  canvasMeta.textContent = `${metrics.mapWidth} × ${metrics.mapHeight} 地图单位 · 格子大小 ${metrics.gridSize} · 场景 ${sceneWidth} × ${sceneHeight} px · 视图缩放 ${zoomPercent}%`;
+}
+
+function ensureInitialViewport() {
+  if (state.view.initialized) {
+    return;
+  }
+  state.view.initialized = true;
+  centerViewportOnMap();
+}
+
+
+function renderMapBackground() {
+  mapBackgroundLayer.innerHTML = "";
   const { width, height } = getCanvasPixelSize();
 
-  // 最底层始终是黑灰色背景
-  refImageLayer.appendChild(
-    createSvgElement("rect", {
-      x: 0,
-      y: 0,
-      width,
-      height,
-      fill: "#2a2a2e",
-      rx: 18,
-      ry: 18,
-    })
-  );
+  mapBackgroundLayer.appendChild(createSvgElement("rect", {
+    x: 0,
+    y: 0,
+    width,
+    height,
+    fill: "#2a2a2e",
+    rx: 18,
+    ry: 18,
+  }));
 
-  if (!state.refImage.dataUrl) {
+  if (!state.mapBackground.dataUrl) {
     return;
   }
 
-  // 有参考图时，在底色上面叠加参考图
   const image = createSvgElement("image", {
     x: 0,
     y: 0,
     width,
     height,
-    opacity: state.refImage.opacity,
+    opacity: state.mapBackground.opacity,
     preserveAspectRatio: "xMidYMid meet",
     "pointer-events": "none",
   });
-  // 同时设置 href 和 xlink:href 以确保所有浏览器兼容
-  image.setAttribute("href", state.refImage.dataUrl);
-  image.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", state.refImage.dataUrl);
-  refImageLayer.appendChild(image);
+  image.setAttribute("href", state.mapBackground.dataUrl);
+  image.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", state.mapBackground.dataUrl);
+  mapBackgroundLayer.appendChild(image);
 }
 
 function buildGrid() {
@@ -637,20 +844,17 @@ function buildGrid() {
   const labelStepX = cols > 40 ? 5 : cols > 24 ? 2 : 1;
   const labelStepY = rows > 40 ? 5 : rows > 24 ? 2 : 1;
 
-  // 网格层只画线条，不画任何背景矩形，以免遮挡底层的参考图
   for (let col = 0; col <= cols; col += 1) {
     const x = col * cellPx;
     const major = col % 5 === 0;
-    gridLayer.appendChild(
-      createSvgElement("line", {
-        x1: x,
-        y1: 0,
-        x2: x,
-        y2: height,
-        stroke: major ? "rgba(255,255,255,0.3)" : "rgba(255,255,255,0.15)",
-        "stroke-width": major ? gridLineWidth * 1.35 : gridLineWidth,
-      })
-    );
+    gridLayer.appendChild(createSvgElement("line", {
+      x1: x,
+      y1: 0,
+      x2: x,
+      y2: height,
+      stroke: major ? "rgba(255,255,255,0.3)" : "rgba(255,255,255,0.15)",
+      "stroke-width": major ? gridLineWidth * 1.35 : gridLineWidth,
+    }));
 
     if (col < cols && col % labelStepX === 0) {
       const text = createSvgElement("text", {
@@ -669,16 +873,14 @@ function buildGrid() {
   for (let row = 0; row <= rows; row += 1) {
     const y = row * cellPx;
     const major = row % 5 === 0;
-    gridLayer.appendChild(
-      createSvgElement("line", {
-        x1: 0,
-        y1: y,
-        x2: width,
-        y2: y,
-        stroke: major ? "rgba(255,255,255,0.3)" : "rgba(255,255,255,0.15)",
-        "stroke-width": major ? gridLineWidth * 1.35 : gridLineWidth,
-      })
-    );
+    gridLayer.appendChild(createSvgElement("line", {
+      x1: 0,
+      y1: y,
+      x2: width,
+      y2: y,
+      stroke: major ? "rgba(255,255,255,0.3)" : "rgba(255,255,255,0.15)",
+      "stroke-width": major ? gridLineWidth * 1.35 : gridLineWidth,
+    }));
 
     if (row < rows && row % labelStepY === 0) {
       const text = createSvgElement("text", {
@@ -693,38 +895,469 @@ function buildGrid() {
     }
   }
 
-  gridLayer.appendChild(
-    createSvgElement("rect", {
-      x: 1.5,
-      y: 1.5,
-      width: Math.max(width - 3, 0),
-      height: Math.max(height - 3, 0),
-      fill: "none",
-      stroke: "rgba(255,255,255,0.25)",
-      "stroke-width": 3,
-      rx: 18,
-      ry: 18,
-    })
-  );
+  gridLayer.appendChild(createSvgElement("rect", {
+    x: 1.5,
+    y: 1.5,
+    width: Math.max(width - 3, 0),
+    height: Math.max(height - 3, 0),
+    fill: "none",
+    stroke: "rgba(255,255,255,0.25)",
+    "stroke-width": 3,
+    rx: 18,
+    ry: 18,
+  }));
 }
 
-function enterEditMode(targetIds = state.selectedObjectIds, statusMessage) {
-  state.activeTool = "edit";
-  state.draft.points = [];
-  state.draft.cursor = null;
-  setSelectedIds(targetIds);
-  clearPointSelection();
-  renderAll();
-  if (statusMessage) {
-    setStatus(statusMessage, true);
+function getExternalRefRect(ref) {
+  return {
+    minX: ref.x,
+    minY: ref.y,
+    maxX: ref.x + ref.width,
+    maxY: ref.y + ref.height,
+    width: ref.width,
+    height: ref.height,
+  };
+}
+
+function computeExternalSelectionBBox(refs = getSelectedExternalRefs()) {
+  if (!refs.length) {
+    return null;
   }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  refs.forEach((ref) => {
+    minX = Math.min(minX, ref.x);
+    minY = Math.min(minY, ref.y);
+    maxX = Math.max(maxX, ref.x + ref.width);
+    maxY = Math.max(maxY, ref.y + ref.height);
+  });
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+    center: { x: (minX + maxX) / 2, y: (minY + maxY) / 2 },
+  };
+}
+
+function renderExternalRefs() {
+  externalRefLayer.innerHTML = "";
+
+  state.externalRefs.forEach((ref) => {
+    const group = createSvgElement("g", { "data-external-ref-id": ref.id });
+    const draggingSelectedRef = pointerState?.type === "move-external" && isExternalSelected(ref.id);
+    const externalCursor = state.activeTool === "edit" ? (draggingSelectedRef ? "grabbing" : "grab") : "default";
+    const shadow = createSvgElement("rect", {
+      x: ref.x - 8,
+      y: ref.y - 8,
+      width: ref.width + 16,
+      height: ref.height + 16,
+      rx: 18,
+      ry: 18,
+      fill: "rgba(15,23,42,0.28)",
+      opacity: isExternalSelected(ref.id) ? 0.22 : 0.14,
+      filter: "drop-shadow(0 16px 24px rgba(0,0,0,0.28))",
+      "pointer-events": "none",
+    });
+
+    const image = createSvgElement("image", {
+      x: ref.x,
+      y: ref.y,
+      width: ref.width,
+      height: ref.height,
+      opacity: ref.opacity,
+      rx: 16,
+      ry: 16,
+      preserveAspectRatio: "none",
+      cursor: externalCursor,
+      "pointer-events": "none",
+      "data-external-ref-id": ref.id,
+    });
+    image.setAttribute("href", ref.dataUrl);
+    image.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", ref.dataUrl);
+
+    const moveHit = createSvgElement("rect", {
+      x: ref.x,
+      y: ref.y,
+      width: ref.width,
+      height: ref.height,
+      rx: 16,
+      ry: 16,
+      fill: "rgba(255,255,255,0.001)",
+      cursor: externalCursor,
+      "data-external-ref-id": ref.id,
+    });
+
+    const frame = createSvgElement("rect", {
+
+      x: ref.x,
+      y: ref.y,
+      width: ref.width,
+      height: ref.height,
+      rx: 16,
+      ry: 16,
+      fill: "none",
+      stroke: isExternalSelected(ref.id) ? "rgba(96,165,250,0.98)" : "rgba(255,255,255,0.12)",
+      "stroke-width": isExternalSelected(ref.id) ? 2.4 : 1.2,
+      "pointer-events": "none",
+    });
+    if (isExternalSelected(ref.id)) {
+      frame.style.filter = "drop-shadow(0 0 8px rgba(96,165,250,0.92)) drop-shadow(0 0 16px rgba(96,165,250,0.4))";
+    }
+
+
+    const nameBg = createSvgElement("rect", {
+      x: ref.x + 10,
+      y: ref.y + 10,
+      width: Math.max(88, ref.name.length * 8 + 20),
+      height: 24,
+      rx: 12,
+      ry: 12,
+      fill: "rgba(15,23,42,0.72)",
+      "pointer-events": "none",
+    });
+    const label = createSvgElement("text", {
+      x: ref.x + 18,
+      y: ref.y + 26,
+      fill: "white",
+      "font-size": 12,
+      "font-weight": 700,
+      "pointer-events": "none",
+    });
+    const groupName = ref.groupId ? ` · ${getExternalGroupById(ref.groupId)?.name || "分组"}` : "";
+    label.textContent = `${ref.name}${groupName}`;
+
+    group.append(shadow, image, moveHit, frame, nameBg, label);
+
+    group.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) {
+        return;
+      }
+      if (state.activeTool !== "edit") {
+        setStatus("请先切换到编辑模式，再调整外部参考图", true);
+        return;
+      }
+      if (state.modifiers.q) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      startExternalSelectionAndTransform(event, ref.id);
+    });
+
+
+    group.addEventListener("click", (event) => {
+      event.stopPropagation();
+    });
+
+    externalRefLayer.appendChild(group);
+  });
+}
+
+function renderDraftOverlay() {
+  if (!state.draft.points.length || state.activeTool === "edit") {
+    return;
+  }
+
+  const toolMeta = TYPE_META[state.activeTool];
+  const previewPoints = state.draft.cursor ? [...state.draft.points, state.draft.cursor] : state.draft.points;
+  const isPolygon = toolMeta.shape === "polygon";
+  overlayLayer.appendChild(createSvgElement(isPolygon && previewPoints.length > 2 ? "polygon" : "polyline", {
+    points: pointsToAttribute(previewPoints),
+    fill: isPolygon && previewPoints.length > 2 ? rgba(toolMeta.color, 0.22) : "none",
+    stroke: toolMeta.color,
+    "stroke-width": 2.2,
+    "stroke-dasharray": "8 6",
+    "stroke-linejoin": "round",
+    "stroke-linecap": "round",
+    opacity: 0.95,
+  }));
+
+  state.draft.points.forEach((point, index) => {
+    overlayLayer.appendChild(createSvgElement("circle", {
+      cx: point.x,
+      cy: point.y,
+      r: 4.8,
+      fill: "white",
+      stroke: toolMeta.color,
+      "stroke-width": 2,
+    }));
+
+    const label = createSvgElement("text", {
+      x: point.x + 8,
+      y: point.y - 8,
+      fill: shiftColor(toolMeta.color, -38).css,
+      "font-size": 11,
+      "font-weight": 700,
+    });
+    label.textContent = index + 1;
+    overlayLayer.appendChild(label);
+  });
+}
+
+function renderSelectionFrame(selectedObjects) {
+  if (!selectedObjects.length) {
+    return;
+  }
+  const allPoints = selectedObjects.flatMap((object) => object.points);
+  const bbox = computeBoundingBox(allPoints);
+  const center = computeCenter(allPoints);
+  const label = `编辑 · ${TRANSFORM_META[state.transformMode].hotkey} ${TRANSFORM_META[state.transformMode].name}`;
+
+  overlayLayer.appendChild(createSvgElement("rect", {
+    x: bbox.minX - 10,
+    y: bbox.minY - 10,
+    width: bbox.width + 20,
+    height: bbox.height + 20,
+    rx: 12,
+    ry: 12,
+    fill: "none",
+    stroke: "rgba(37,99,235,0.72)",
+    "stroke-width": 1.8,
+    "stroke-dasharray": "8 6",
+    "pointer-events": "none",
+  }));
+
+  overlayLayer.appendChild(createSvgElement("circle", {
+    cx: center.x,
+    cy: center.y,
+    r: 5,
+    fill: "#2563eb",
+    stroke: "white",
+    "stroke-width": 2,
+    "pointer-events": "none",
+  }));
+
+  const badgeWidth = Math.max(118, label.length * 8.4);
+  overlayLayer.appendChild(createSvgElement("rect", {
+    x: center.x - badgeWidth / 2,
+    y: bbox.minY - 44,
+    width: badgeWidth,
+    height: 24,
+    rx: 12,
+    ry: 12,
+    fill: "rgba(37,99,235,0.86)",
+    "pointer-events": "none",
+  }));
+
+  const labelText = createSvgElement("text", {
+    x: center.x,
+    y: bbox.minY - 28,
+    fill: "white",
+    "text-anchor": "middle",
+    "font-size": 12,
+    "font-weight": 700,
+    "pointer-events": "none",
+  });
+  labelText.textContent = label;
+  overlayLayer.appendChild(labelText);
+}
+
+function renderPointHandles(selectedObjects) {
+  if (state.activeTool !== "edit" || state.modifiers.alt || !selectedObjects.length || state.selectedExternalRefIds.length) {
+    return;
+  }
+  if (pointerState && ["move-objects", "rotate-objects", "scale-objects"].includes(pointerState.type)) {
+    return;
+  }
+
+  const zoom = Math.max(state.view.zoom, 0.35);
+
+  selectedObjects.forEach((object) => {
+    if (!state.layers[object.layerId]?.visible) {
+      return;
+    }
+
+    // 根据物体包围盒和点数量计算自适应缩放因子
+    const bbox = computeBoundingBox(object.points);
+    const bboxSize = Math.max(bbox.width, bbox.height, 1);
+    const pointCount = object.points.length;
+    // 物体在屏幕上的像素大小
+    const screenSize = bboxSize * zoom;
+    // 理想情况下每个点占的屏幕空间（直径）
+    const spacePerPoint = screenSize / Math.max(pointCount, 1);
+    // 基准直径（未选中时 5.6*2=11.2 像素）
+    const baseDiameter = 11.2;
+    // 如果每个点的空间不够放下基准直径，就按比例缩小
+    const densityScale = spacePerPoint < baseDiameter ? clamp(spacePerPoint / baseDiameter, 0.25, 1) : 1;
+
+    object.points.forEach((point, pointIndex) => {
+      const key = makePointKey(object.id, pointIndex);
+      const selected = isPointSelected(key);
+      const baseR = selected ? 6.6 : 5.6;
+      const r = baseR * densityScale / zoom;
+      const sw = 2.2 * densityScale / zoom;
+      const handle = createSvgElement("circle", {
+        cx: point.x,
+        cy: point.y,
+        r: r,
+        fill: selected ? "#ef4444" : "white",
+        stroke: selected ? "#991b1b" : "#2563eb",
+        "stroke-width": sw,
+        class: `handle-point${selected ? " selected" : ""}`,
+      });
+
+      handle.addEventListener("click", (event) => {
+        event.stopPropagation();
+      });
+
+      handle.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0 || state.modifiers.q) {
+          return;
+        }
+        event.stopPropagation();
+        if (state.modifiers.alt || event.altKey) {
+          setStatus("按住 Alt 时已禁止顶点编辑", true);
+          return;
+        }
+        const additive = event.shiftKey || state.modifiers.shift;
+        if (additive) {
+          if (!isPointSelected(key)) {
+            setSelectedPointKeys([...state.selectedPointKeys, key]);
+          }
+        } else {
+          setSelectedIds([object.id]);
+          setSelectedPointKeys([key]);
+        }
+        renderAll();
+        startPointMove(event);
+      });
+
+      overlayLayer.appendChild(handle);
+    });
+  });
+}
+
+function renderMarquee() {
+  if (!state.marquee) {
+    return;
+  }
+  const rect = getRectFromPoints(state.marquee.start, state.marquee.current);
+  overlayLayer.appendChild(createSvgElement("rect", {
+    x: rect.left,
+    y: rect.top,
+    width: Math.max(rect.width, 1),
+    height: Math.max(rect.height, 1),
+    fill: "rgba(37,99,235,0.12)",
+    stroke: state.marquee.mode === "points" ? "rgba(239,68,68,0.85)" : "rgba(37,99,235,0.85)",
+    "stroke-width": 1.8,
+    "stroke-dasharray": "8 6",
+    "pointer-events": "none",
+  }));
+}
+
+function renderSceneOverlay() {
+  sceneOverlayLayer.innerHTML = "";
+  sceneOverlayLayer.setAttribute("pointer-events", "none");
+
+  const selectedExternalRefs = getSelectedExternalRefs();
+  if (selectedExternalRefs.length && state.activeTool === "edit") {
+    const bbox = computeExternalSelectionBBox(selectedExternalRefs);
+    const zoom = Math.max(state.view.zoom, 0.35);
+    const visibleRadius = 6.2 / zoom;
+    const glowRadius = 12 / zoom;
+    const hitRadius = 24 / zoom;
+
+    const selectionFrame = createSvgElement("rect", {
+      x: bbox.minX,
+      y: bbox.minY,
+      width: Math.max(bbox.width, 1),
+      height: Math.max(bbox.height, 1),
+      rx: 16 / zoom,
+      ry: 16 / zoom,
+      fill: "none",
+      stroke: "rgba(96,165,250,0.94)",
+      "stroke-width": 2 / zoom,
+      "pointer-events": "none",
+    });
+    selectionFrame.style.filter = "drop-shadow(0 0 8px rgba(96,165,250,0.5))";
+    sceneOverlayLayer.appendChild(selectionFrame);
+
+    getExternalResizeHandles(bbox).forEach((handleMeta) => {
+      const hitArea = createSvgElement("circle", {
+        cx: handleMeta.x,
+        cy: handleMeta.y,
+        r: hitRadius,
+        fill: "rgba(255,255,255,0.001)",
+        cursor: handleMeta.cursor,
+        "pointer-events": "all",
+      });
+      hitArea.addEventListener("click", (event) => {
+        event.stopPropagation();
+      });
+      hitArea.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        startExternalResizeFromHandle(event, handleMeta.id);
+      });
+      sceneOverlayLayer.appendChild(hitArea);
+
+      const handleGlow = createSvgElement("circle", {
+        cx: handleMeta.x,
+        cy: handleMeta.y,
+        r: glowRadius,
+        fill: "rgba(255,255,255,0.28)",
+        "pointer-events": "none",
+      });
+      handleGlow.style.filter = "drop-shadow(0 0 10px rgba(255,255,255,0.68))";
+      sceneOverlayLayer.appendChild(handleGlow);
+
+      const handle = createSvgElement("circle", {
+        cx: handleMeta.x,
+        cy: handleMeta.y,
+        r: visibleRadius,
+        fill: "#ffffff",
+        stroke: "rgba(37,99,235,0.9)",
+        "stroke-width": 2 / zoom,
+        "pointer-events": "none",
+      });
+      handle.style.filter = "drop-shadow(0 0 6px rgba(255,255,255,0.96))";
+      sceneOverlayLayer.appendChild(handle);
+    });
+  }
+
+  if (state.externalMarquee) {
+
+
+
+    const rect = getRectFromPoints(state.externalMarquee.start, state.externalMarquee.current);
+    sceneOverlayLayer.appendChild(createSvgElement("rect", {
+      x: rect.left,
+      y: rect.top,
+      width: Math.max(rect.width, 1),
+      height: Math.max(rect.height, 1),
+      fill: "rgba(96,165,250,0.12)",
+      stroke: "rgba(96,165,250,0.95)",
+      "stroke-width": 1.8,
+      "stroke-dasharray": "10 6",
+      "pointer-events": "none",
+    }));
+  }
+}
+
+function renderOverlay() {
+  overlayLayer.innerHTML = "";
+  renderDraftOverlay();
+  if (state.activeTool === "edit" && !state.selectedExternalRefIds.length) {
+    const selectedObjects = getSelectedObjects().filter((object) => state.layers[object.layerId]?.visible);
+    renderSelectionFrame(selectedObjects);
+    renderPointHandles(selectedObjects);
+  }
+  renderMarquee();
 }
 
 function applySelectionFromClick(id, additive) {
   if (!id) {
     return;
   }
-
+  clearExternalSelection();
   if (additive) {
     if (isSelected(id)) {
       setSelectedIds(state.selectedObjectIds.filter((item) => item !== id));
@@ -740,9 +1373,10 @@ function renderObjects() {
   objectLayer.innerHTML = "";
   const singleSelectedId = state.selectedObjectIds.length === 1 ? state.selectedObjectIds[0] : null;
 
-  LAYERS.forEach((layer) => {
-    const layerState = state.layers[layer.id];
+  getOrderedLayers().forEach((layerState) => {
+    const layer = layerState;
     const group = createSvgElement("g", { "data-layer": layer.id });
+
 
     if (!layerState.visible) {
       group.setAttribute("display", "none");
@@ -754,9 +1388,8 @@ function renderObjects() {
         const style = getShapeStyle(object);
         const selected = isSelected(object.id);
         const shapeGroup = createSvgElement("g", { "data-object-id": object.id });
-
-        // 有 subPaths 的对象使用 <path> 渲染多子路径（compound path），避免连接线
         let element;
+
         if (object.subPaths && object.subPaths.length) {
           const isClosed = TYPE_META[object.type].shape === "polygon";
           element = createSvgElement("path", {
@@ -767,7 +1400,7 @@ function renderObjects() {
             "stroke-linejoin": "round",
             "stroke-linecap": "round",
             "vector-effect": "non-scaling-stroke",
-            "fill-rule": "evenodd",
+            "fill-rule": "nonzero",
             opacity: selected ? 1 : 0.98,
           });
         } else {
@@ -790,7 +1423,6 @@ function renderObjects() {
         if (selected) {
           element.style.filter = "drop-shadow(0 0 8px rgba(37,99,235,0.32))";
         }
-
         element.style.cursor = state.activeTool === "edit" ? (state.modifiers.q ? "crosshair" : "pointer") : "crosshair";
 
         element.addEventListener("click", (event) => {
@@ -798,20 +1430,13 @@ function renderObjects() {
         });
 
         element.addEventListener("pointerdown", (event) => {
-          if (event.button !== 0) {
+          if (event.button !== 0 || state.modifiers.q) {
             return;
           }
-
-          if (state.modifiers.q) {
-            return;
-          }
-
           event.stopPropagation();
-
           if (state.activeTool !== "edit") {
             return;
           }
-
           const additive = event.shiftKey || state.modifiers.shift;
           if (additive) {
             applySelectionFromClick(object.id, true);
@@ -820,13 +1445,11 @@ function renderObjects() {
             setStatus(getSelectionSummary(), true);
             return;
           }
-
           if (!isSelected(object.id) || state.selectedObjectIds.length !== 1) {
             setSelectedIds([object.id]);
             clearPointSelection();
             renderAll();
           }
-
           startObjectTransform(event);
         });
 
@@ -839,19 +1462,15 @@ function renderObjects() {
         element.addEventListener("contextmenu", (event) => {
           event.preventDefault();
           event.stopPropagation();
-
           if (state.activeTool !== "edit") {
             setStatus("请先双击对象进入编辑模式，再右键使用菜单", true);
             return;
           }
-
           if (!isSelected(object.id)) {
             setSelectedIds([object.id]);
             clearPointSelection();
             renderAll();
           }
-
-          // 显示自定义右键菜单
           const canvasRect = canvasScroll.closest(".canvas-panel").getBoundingClientRect();
           const menuX = event.clientX - canvasRect.left;
           const menuY = event.clientY - canvasRect.top;
@@ -865,17 +1484,15 @@ function renderObjects() {
           const badgeText = `${object.name} · 高度 ${object.height}`;
           const badgeWidth = Math.max(120, badgeText.length * 9.4);
           const labelGroup = createSvgElement("g", { "pointer-events": "none" });
-          labelGroup.appendChild(
-            createSvgElement("rect", {
-              x: center.x - badgeWidth / 2,
-              y: center.y - 36,
-              width: badgeWidth,
-              height: 24,
-              rx: 12,
-              ry: 12,
-              fill: "rgba(15,23,42,0.72)",
-            })
-          );
+          labelGroup.appendChild(createSvgElement("rect", {
+            x: center.x - badgeWidth / 2,
+            y: center.y - 36,
+            width: badgeWidth,
+            height: 24,
+            rx: 12,
+            ry: 12,
+            fill: "rgba(15,23,42,0.72)",
+          }));
           const labelText = createSvgElement("text", {
             x: center.x,
             y: center.y - 20,
@@ -896,273 +1513,243 @@ function renderObjects() {
   });
 }
 
-function renderDraftOverlay() {
-  if (!state.draft.points.length || state.activeTool === "edit") {
-    return;
-  }
-
-  const toolMeta = TYPE_META[state.activeTool];
-  const previewPoints = state.draft.cursor ? [...state.draft.points, state.draft.cursor] : state.draft.points;
-  const isPolygon = toolMeta.shape === "polygon";
-  overlayLayer.appendChild(
-    createSvgElement(isPolygon && previewPoints.length > 2 ? "polygon" : "polyline", {
-      points: pointsToAttribute(previewPoints),
-      fill: isPolygon && previewPoints.length > 2 ? rgba(toolMeta.color, 0.22) : "none",
-      stroke: toolMeta.color,
-      "stroke-width": 2.2,
-      "stroke-dasharray": "8 6",
-      "stroke-linejoin": "round",
-      "stroke-linecap": "round",
-      opacity: 0.95,
-    })
-  );
-
-  state.draft.points.forEach((point, index) => {
-    overlayLayer.appendChild(
-      createSvgElement("circle", {
-        cx: point.x,
-        cy: point.y,
-        r: 4.8,
-        fill: "white",
-        stroke: toolMeta.color,
-        "stroke-width": 2,
-      })
-    );
-
-    const label = createSvgElement("text", {
-      x: point.x + 8,
-      y: point.y - 8,
-      fill: shiftColor(toolMeta.color, -38).css,
-      "font-size": 11,
-      "font-weight": 700,
-    });
-    label.textContent = index + 1;
-    overlayLayer.appendChild(label);
-  });
-}
-
-function renderSelectionFrame(selectedObjects) {
-  if (!selectedObjects.length) {
-    return;
-  }
-
-  const allPoints = selectedObjects.flatMap((object) => object.points);
-  const bbox = computeBoundingBox(allPoints);
-  const center = computeCenter(allPoints);
-  const label = `编辑 · ${TRANSFORM_META[state.transformMode].hotkey} ${TRANSFORM_META[state.transformMode].name}`;
-
-  overlayLayer.appendChild(
-    createSvgElement("rect", {
-      x: bbox.minX - 10,
-      y: bbox.minY - 10,
-      width: bbox.width + 20,
-      height: bbox.height + 20,
-      rx: 12,
-      ry: 12,
-      fill: "none",
-      stroke: "rgba(37,99,235,0.72)",
-      "stroke-width": 1.8,
-      "stroke-dasharray": "8 6",
-      "pointer-events": "none",
-    })
-  );
-
-  overlayLayer.appendChild(
-    createSvgElement("circle", {
-      cx: center.x,
-      cy: center.y,
-      r: 5,
-      fill: "#2563eb",
-      stroke: "white",
-      "stroke-width": 2,
-      "pointer-events": "none",
-    })
-  );
-
-  const badgeWidth = Math.max(118, label.length * 8.4);
-  overlayLayer.appendChild(
-    createSvgElement("rect", {
-      x: center.x - badgeWidth / 2,
-      y: bbox.minY - 44,
-      width: badgeWidth,
-      height: 24,
-      rx: 12,
-      ry: 12,
-      fill: "rgba(37,99,235,0.86)",
-      "pointer-events": "none",
-    })
-  );
-
-  const labelText = createSvgElement("text", {
-    x: center.x,
-    y: bbox.minY - 28,
-    fill: "white",
-    "text-anchor": "middle",
-    "font-size": 12,
-    "font-weight": 700,
-    "pointer-events": "none",
-  });
-  labelText.textContent = label;
-  overlayLayer.appendChild(labelText);
-}
-
-function renderPointHandles(selectedObjects) {
-  if (state.activeTool !== "edit" || state.modifiers.alt || !selectedObjects.length) {
-    return;
-  }
-
-  selectedObjects.forEach((object) => {
-    if (!state.layers[object.layerId]?.visible) {
-      return;
-    }
-
-    object.points.forEach((point, pointIndex) => {
-      const key = makePointKey(object.id, pointIndex);
-      const selected = isPointSelected(key);
-      const handle = createSvgElement("circle", {
-        cx: point.x,
-        cy: point.y,
-        r: selected ? 6.6 : 5.6,
-        fill: selected ? "#ef4444" : "white",
-        stroke: selected ? "#991b1b" : "#2563eb",
-        "stroke-width": 2.2,
-        class: `handle-point${selected ? " selected" : ""}`,
-      });
-
-      handle.addEventListener("click", (event) => {
-        event.stopPropagation();
-      });
-
-      handle.addEventListener("pointerdown", (event) => {
-        if (event.button !== 0) {
-          return;
-        }
-
-        if (state.modifiers.q) {
-          return;
-        }
-
-        event.stopPropagation();
-
-        if (state.modifiers.alt || event.altKey) {
-          setStatus("按住 Alt 时已禁止顶点编辑", true);
-          return;
-        }
-
-        const additive = event.shiftKey || state.modifiers.shift;
-        if (additive) {
-          if (!isPointSelected(key)) {
-            setSelectedPointKeys([...state.selectedPointKeys, key]);
-          }
-        } else {
-          setSelectedIds([object.id]);
-          setSelectedPointKeys([key]);
-        }
-
-        renderAll();
-        startPointMove(event);
-      });
-
-      overlayLayer.appendChild(handle);
-    });
-  });
-}
-
-function renderMarquee() {
-  if (!state.marquee) {
-    return;
-  }
-
-  const rect = getRectFromPoints(state.marquee.start, state.marquee.current);
-  overlayLayer.appendChild(
-    createSvgElement("rect", {
-      x: rect.left,
-      y: rect.top,
-      width: Math.max(rect.width, 1),
-      height: Math.max(rect.height, 1),
-      fill: "rgba(37,99,235,0.12)",
-      stroke: state.marquee.mode === "points" ? "rgba(239,68,68,0.85)" : "rgba(37,99,235,0.85)",
-      "stroke-width": 1.8,
-      "stroke-dasharray": "8 6",
-      "pointer-events": "none",
-    })
-  );
-}
-
-function renderOverlay() {
-  overlayLayer.innerHTML = "";
-  renderDraftOverlay();
-
-  if (state.activeTool === "edit") {
-    const selectedObjects = getSelectedObjects().filter((object) => state.layers[object.layerId]?.visible);
-    renderSelectionFrame(selectedObjects);
-    renderPointHandles(selectedObjects);
-  }
-
-  renderMarquee();
-}
-
 function getSelectedTypeSummary(objects) {
-  const names = Array.from(new Set(objects.map((item) => TYPE_META[item.type].name)));
-  return names.join("、");
+  return Array.from(new Set(objects.map((item) => TYPE_META[item.type].name))).join("、");
+}
+
+function renderDefaultPropertyPanel() {
+  propertyPanel.innerHTML = `
+    <div class="property-empty">
+      <strong>当前没有选中对象。</strong><br />
+      当前工具：<strong>${TYPE_META[state.activeTool].name}</strong><br />
+      编辑模式当前变换：<strong>${TRANSFORM_META[state.transformMode].hotkey} ${TRANSFORM_META[state.transformMode].name}</strong><br />
+      新对象默认高度：<strong>${state.draftDefaults.height}</strong>
+    </div>
+    <div class="property-field" style="margin-top: 14px;">
+      <label for="defaultHeightInput">新对象默认高度</label>
+      <input id="defaultHeightInput" type="number" min="0" step="1" value="${state.draftDefaults.height}" />
+    </div>
+    <div class="badge-line">提示：Alt + 鼠标中键平移场景；Q 框选地图对象或外部参考图。</div>
+    <div class="badge-line" style="margin-top: 10px;">提示：按住 Alt 时绝对不会编辑顶点。</div>
+    <div class="badge-line" style="margin-top: 10px;">提示：Alt + E 合并多选的同类型地图对象；Alt + G 处理外部参考图分组。</div>
+    ${state.mapBackground.dataUrl ? `
+    <div style="margin-top: 14px; border-top: 1px solid rgba(0,0,0,0.08); padding-top: 12px;">
+      <div class="property-field">
+        <label for="mapBackgroundOpacityInput">绘制区域底图透明度</label>
+        <input id="mapBackgroundOpacityInput" type="range" min="0" max="1" step="0.05" value="${state.mapBackground.opacity}" style="width: 100%;" />
+        <div class="badge-line" style="margin-top: 4px;">${Math.round(state.mapBackground.opacity * 100)}%</div>
+      </div>
+      <button id="removeMapBackgroundBtn" class="ghost-btn" style="margin-top: 8px; color: #ef4444;">移除绘制区域底图</button>
+    </div>
+    ` : ""}
+  `;
+
+  document.getElementById("defaultHeightInput")?.addEventListener("change", (event) => {
+    state.draftDefaults.height = Math.max(0, Number(event.target.value) || 0);
+    renderPropertyPanel();
+  });
+
+  const opacityInput = document.getElementById("mapBackgroundOpacityInput");
+  opacityInput?.addEventListener("input", (event) => {
+    state.mapBackground.opacity = Number(event.target.value);
+    renderMapBackground();
+    const badge = event.target.parentElement?.querySelector(".badge-line");
+    if (badge) {
+      badge.textContent = `${Math.round(state.mapBackground.opacity * 100)}%`;
+    }
+  });
+  opacityInput?.addEventListener("change", () => {
+    pushHistory();
+    renderAll();
+  });
+
+  document.getElementById("removeMapBackgroundBtn")?.addEventListener("click", () => {
+    state.mapBackground.dataUrl = null;
+    state.mapBackground.opacity = 0.3;
+    pushHistory();
+    renderAll();
+    setStatus("已移除绘制区域底图", true);
+  });
+}
+
+function renderSingleExternalRefProperty(selectedRef) {
+  propertyPanel.innerHTML = `
+    <div class="property-field">
+      <label for="externalRefName">图片名称</label>
+      <input id="externalRefName" type="text" value="${escapeHtml(selectedRef.name)}" />
+    </div>
+    <div class="property-grid">
+      <div class="property-field">
+        <label>所属分组</label>
+        <div class="badge-line">${selectedRef.groupId ? escapeHtml(getExternalGroupById(selectedRef.groupId)?.name || "未命名分组") : "未分组"}</div>
+      </div>
+      <div class="property-field">
+        <label>当前模式</label>
+        <div class="badge-line">拖动图片移动 / 角点等比缩放</div>
+
+      </div>
+
+    </div>
+    <div class="property-grid">
+      <div class="property-field">
+        <label>位置</label>
+        <div class="badge-line">${Math.round(selectedRef.x)}, ${Math.round(selectedRef.y)}</div>
+      </div>
+      <div class="property-field">
+        <label>尺寸</label>
+        <div class="badge-line">${Math.round(selectedRef.width)} × ${Math.round(selectedRef.height)}</div>
+      </div>
+    </div>
+    <div class="property-field">
+      <label for="externalRefOpacity">图片透明度</label>
+      <input id="externalRefOpacity" type="range" min="0.1" max="1" step="0.05" value="${selectedRef.opacity}" />
+      <div class="badge-line">${Math.round(selectedRef.opacity * 100)}%</div>
+    </div>
+    <button id="deleteExternalRefBtn" class="danger-btn">删除这张外部参考图</button>
+    <div class="ref-panel-note">提示：外部参考图不参与地图顶点编辑；按 <strong>Alt + G</strong> 可打组 / 解组。</div>
+  `;
+
+  document.getElementById("externalRefName")?.addEventListener("change", (event) => {
+    selectedRef.name = event.target.value.trim() || selectedRef.name;
+    pushHistory();
+    renderAll();
+  });
+
+  const opacityInput = document.getElementById("externalRefOpacity");
+  opacityInput?.addEventListener("input", (event) => {
+    selectedRef.opacity = Number(event.target.value);
+    renderExternalRefs();
+    renderSceneOverlay();
+    const badge = event.target.parentElement?.querySelector(".badge-line");
+    if (badge) {
+      badge.textContent = `${Math.round(selectedRef.opacity * 100)}%`;
+    }
+  });
+  opacityInput?.addEventListener("change", () => {
+    pushHistory();
+    renderAll();
+  });
+
+  document.getElementById("deleteExternalRefBtn")?.addEventListener("click", deleteSelectedExternalRefs);
+}
+
+function renderGroupProperty(group, refs) {
+  propertyPanel.innerHTML = `
+    <div class="property-field">
+      <label for="externalGroupName">分组名称</label>
+      <input id="externalGroupName" type="text" value="${escapeHtml(group.name)}" />
+    </div>
+    <div class="property-grid">
+      <div class="property-field">
+        <label>成员数量</label>
+        <div class="badge-line">${refs.length} 张图片</div>
+      </div>
+      <div class="property-field">
+        <label>当前模式</label>
+        <div class="badge-line">拖动整组移动 / 角点等比缩放</div>
+      </div>
+
+    </div>
+    <div class="property-field">
+      <label for="externalGroupOpacity">组内统一透明度</label>
+
+      <input id="externalGroupOpacity" type="range" min="0.1" max="1" step="0.05" value="${refs[0]?.opacity ?? 0.7}" />
+      <div class="badge-line">${Math.round((refs[0]?.opacity ?? 0.7) * 100)}%</div>
+    </div>
+    <button id="ungroupExternalBtn" class="ghost-btn">解组 (Alt+G)</button>
+    <button id="deleteExternalGroupBtn" class="danger-btn" style="margin-top: 10px;">删除整组外部参考图</button>
+    <div class="ref-panel-note">当前点击组内任意一张图会默认选中整组，便于整体管理与变换。</div>
+  `;
+
+  document.getElementById("externalGroupName")?.addEventListener("change", (event) => {
+    group.name = event.target.value.trim() || group.name;
+    pushHistory();
+    renderAll();
+  });
+
+  const opacityInput = document.getElementById("externalGroupOpacity");
+  opacityInput?.addEventListener("input", (event) => {
+    const value = Number(event.target.value);
+    refs.forEach((ref) => {
+      ref.opacity = value;
+    });
+    renderExternalRefs();
+    renderSceneOverlay();
+    const badge = event.target.parentElement?.querySelector(".badge-line");
+    if (badge) {
+      badge.textContent = `${Math.round(value * 100)}%`;
+    }
+  });
+  opacityInput?.addEventListener("change", () => {
+    pushHistory();
+    renderAll();
+  });
+
+  document.getElementById("ungroupExternalBtn")?.addEventListener("click", ungroupSelectedExternalRefs);
+  document.getElementById("deleteExternalGroupBtn")?.addEventListener("click", deleteSelectedExternalRefs);
+}
+
+function renderMultipleExternalRefProperty(refs) {
+  propertyPanel.innerHTML = `
+    <div class="property-empty">
+      <strong>当前已选中 ${refs.length} 张外部参考图。</strong><br />
+      可拖动整体移动，并通过四角手柄整体等比缩放，也可以按 <strong>Alt + G</strong> 打组 / 解组。<br />
+
+      当前涉及分组：<strong>${getSelectedExternalGroupIds().length}</strong>
+    </div>
+    <div class="property-field" style="margin-top: 14px;">
+      <label for="bulkExternalOpacity">批量透明度</label>
+      <input id="bulkExternalOpacity" type="range" min="0.1" max="1" step="0.05" value="${refs[0]?.opacity ?? 0.7}" />
+      <div class="badge-line">${Math.round((refs[0]?.opacity ?? 0.7) * 100)}%</div>
+    </div>
+    <button id="groupExternalBtn" class="ghost-btn">Alt+G 打组 / 解组</button>
+    <button id="deleteExternalBulkBtn" class="danger-btn" style="margin-top: 10px;">删除选中的外部参考图</button>
+  `;
+
+  const opacityInput = document.getElementById("bulkExternalOpacity");
+  opacityInput?.addEventListener("input", (event) => {
+    const value = Number(event.target.value);
+    refs.forEach((ref) => {
+      ref.opacity = value;
+    });
+    renderExternalRefs();
+    renderSceneOverlay();
+    const badge = event.target.parentElement?.querySelector(".badge-line");
+    if (badge) {
+      badge.textContent = `${Math.round(value * 100)}%`;
+    }
+  });
+  opacityInput?.addEventListener("change", () => {
+    pushHistory();
+    renderAll();
+  });
+
+  document.getElementById("groupExternalBtn")?.addEventListener("click", toggleExternalGrouping);
+  document.getElementById("deleteExternalBulkBtn")?.addEventListener("click", deleteSelectedExternalRefs);
 }
 
 function renderPropertyPanel() {
+  const selectedExternalRefs = getSelectedExternalRefs();
+  if (selectedExternalRefs.length) {
+    const singleGroup = getSingleSelectedExternalGroup();
+    if (singleGroup) {
+      renderGroupProperty(singleGroup, selectedExternalRefs);
+      return;
+    }
+    if (selectedExternalRefs.length === 1) {
+      renderSingleExternalRefProperty(selectedExternalRefs[0]);
+      return;
+    }
+    renderMultipleExternalRefProperty(selectedExternalRefs);
+    return;
+  }
+
   const selectedObjects = getSelectedObjects();
   const selectedPointCount = state.selectedPointKeys.length;
   const transformMeta = TRANSFORM_META[state.transformMode];
 
   if (!selectedObjects.length) {
-    propertyPanel.innerHTML = `
-      <div class="property-empty">
-        <strong>当前没有选中对象。</strong><br />
-        当前工具：<strong>${TYPE_META[state.activeTool].name}</strong><br />
-        编辑模式当前变换：<strong>${transformMeta.hotkey} ${transformMeta.name}</strong><br />
-        新对象默认高度：<strong>${state.draftDefaults.height}</strong>
-      </div>
-      <div class="property-field" style="margin-top: 14px;">
-        <label for="defaultHeightInput">新对象默认高度</label>
-        <input id="defaultHeightInput" type="number" min="0" step="1" value="${state.draftDefaults.height}" />
-      </div>
-      <div class="badge-line">提示：Alt + 鼠标中键平移画布；Q 框选对象或点。</div>
-      <div class="badge-line" style="margin-top: 10px;">提示：按住 Alt 时绝对不会编辑顶点。</div>
-      <div class="badge-line" style="margin-top: 10px;">提示：Alt + E 合并多选的同类型对象。</div>
-      <div class="badge-line" style="margin-top: 10px;">提示：选择绘制工具后，按住鼠标左键拖拽持续绘制。</div>
-      ${state.refImage.dataUrl ? `
-      <div style="margin-top: 14px; border-top: 1px solid rgba(0,0,0,0.08); padding-top: 12px;">
-        <div class="property-field">
-          <label for="refOpacityInput">参考图透明度</label>
-          <input id="refOpacityInput" type="range" min="0" max="1" step="0.05" value="${state.refImage.opacity}" style="width: 100%;" />
-          <div class="badge-line" style="margin-top: 4px;">${Math.round(state.refImage.opacity * 100)}%</div>
-        </div>
-        <button id="removeRefBtn" class="ghost-btn" style="margin-top: 8px; color: #ef4444;">移除参考图</button>
-      </div>
-      ` : ""}
-    `;
-
-    document.getElementById("defaultHeightInput")?.addEventListener("change", (event) => {
-      state.draftDefaults.height = Math.max(0, Number(event.target.value) || 0);
-      renderPropertyPanel();
-    });
-
-    document.getElementById("refOpacityInput")?.addEventListener("input", (event) => {
-      state.refImage.opacity = Number(event.target.value);
-      renderRefImage();
-      // 更新百分比显示
-      const badge = event.target.parentElement?.querySelector(".badge-line");
-      if (badge) {
-        badge.textContent = `${Math.round(state.refImage.opacity * 100)}%`;
-      }
-    });
-
-    document.getElementById("removeRefBtn")?.addEventListener("click", () => {
-      state.refImage.dataUrl = null;
-      state.refImage.opacity = 0.3;
-      renderRefImage();
-      renderPropertyPanel();
-      setStatus("已移除参考图", true);
-    });
-
+    renderDefaultPropertyPanel();
     return;
   }
 
@@ -1297,21 +1884,194 @@ function renderPropertyPanel() {
   document.getElementById("deleteObjectBtn")?.addEventListener("click", deleteSelectedObjects);
 }
 
+function createLayerObjectButton(label, metaText, active, onClick, extraClass = "") {
+  const item = document.createElement("button");
+  item.className = `object-item${active ? " active" : ""}${extraClass ? ` ${extraClass}` : ""}`;
+  item.type = "button";
+  item.textContent = label;
+  const meta = document.createElement("small");
+  meta.textContent = metaText;
+  item.appendChild(meta);
+  item.addEventListener("click", onClick);
+  return item;
+}
+
+function renderExternalLayerSection() {
+  const wrapper = document.createElement("div");
+  wrapper.className = "layer-card";
+
+  const row = document.createElement("div");
+  row.className = "layer-row";
+  const title = document.createElement("div");
+  title.className = "layer-title";
+  title.textContent = "外部参考图";
+  const count = document.createElement("span");
+  count.className = "layer-count";
+  count.textContent = `${state.externalRefs.length} 张图片 / ${state.externalRefGroups.length} 个组`;
+  row.append(title, count);
+  wrapper.appendChild(row);
+
+  const list = document.createElement("div");
+  list.className = "ref-tree";
+
+  if (!state.externalRefs.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-text";
+    empty.textContent = "当前还没有外部参考图。";
+    list.appendChild(empty);
+  }
+
+  state.externalRefGroups.forEach((group) => {
+    const members = getExternalGroupMembers(group.id);
+    const groupButton = createLayerObjectButton(
+      group.name,
+      `${members.length} 张图片 · Alt+G 解组`,
+      isWholeGroupSelected(group.id),
+      () => {
+        setSelectedExternalRefIds(members.map((item) => item.id));
+        state.activeTool = "edit";
+        renderAll();
+        setStatus(`已选中外图组：${group.name}`, true);
+      },
+      "group-item"
+    );
+    list.appendChild(groupButton);
+
+    const subList = document.createElement("div");
+    subList.className = "ref-sub-list";
+    members.forEach((ref) => {
+      subList.appendChild(createLayerObjectButton(
+        ref.name,
+        `${Math.round(ref.width)} × ${Math.round(ref.height)}`,
+        isExternalSelected(ref.id),
+        () => {
+          setSelectedExternalRefIds([ref.id]);
+          state.activeTool = "edit";
+          renderAll();
+          setStatus(`已选中外部参考图：${ref.name}`, true);
+        },
+        "sub-item"
+      ));
+    });
+    list.appendChild(subList);
+  });
+
+  state.externalRefs.filter((ref) => !ref.groupId).forEach((ref) => {
+    list.appendChild(createLayerObjectButton(
+      ref.name,
+      `${Math.round(ref.width)} × ${Math.round(ref.height)} · 未分组`,
+      isExternalSelected(ref.id),
+      () => {
+        setSelectedExternalRefIds([ref.id]);
+        state.activeTool = "edit";
+        renderAll();
+        setStatus(`已选中外部参考图：${ref.name}`, true);
+      }
+    ));
+  });
+
+  wrapper.appendChild(list);
+  return wrapper;
+}
+
 function renderLayerPanel() {
   layerPanel.innerHTML = "";
 
-  LAYERS.forEach((layer) => {
-    const layerState = state.layers[layer.id];
-    const objects = state.objects.filter((object) => object.layerId === layer.id);
+  const orderedLayers = getOrderedLayers().reverse();
+
+
+  orderedLayers.forEach((layerState) => {
+    const objects = state.objects.filter((object) => object.layerId === layerState.id);
     const wrapper = document.createElement("div");
     wrapper.className = "layer-card";
+    wrapper.setAttribute("draggable", "true");
+    wrapper.dataset.layerId = layerState.id;
+
+    wrapper.addEventListener("dragstart", (event) => {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", layerState.id);
+      wrapper.classList.add("layer-dragging");
+      requestAnimationFrame(() => wrapper.style.opacity = "0.5");
+    });
+    wrapper.addEventListener("dragend", () => {
+      wrapper.classList.remove("layer-dragging");
+      wrapper.style.opacity = "";
+      layerPanel.querySelectorAll(".layer-card").forEach((el) => el.classList.remove("layer-drop-above", "layer-drop-below"));
+    });
+    wrapper.addEventListener("dragover", (event) => {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+      const rect = wrapper.getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      wrapper.classList.toggle("layer-drop-above", event.clientY < midY);
+      wrapper.classList.toggle("layer-drop-below", event.clientY >= midY);
+    });
+    wrapper.addEventListener("dragleave", () => {
+      wrapper.classList.remove("layer-drop-above", "layer-drop-below");
+    });
+    wrapper.addEventListener("drop", (event) => {
+      event.preventDefault();
+      wrapper.classList.remove("layer-drop-above", "layer-drop-below");
+      const draggedId = event.dataTransfer.getData("text/plain");
+      if (!draggedId || draggedId === layerState.id) {
+        return;
+      }
+      const rect = wrapper.getBoundingClientRect();
+      const midY = rect.top + rect.height / 2;
+      const insertBefore = event.clientY < midY;
+
+      const currentOrder = orderedLayers.map((l) => l.id);
+      const filtered = currentOrder.filter((id) => id !== draggedId);
+      const targetIndex = filtered.indexOf(layerState.id);
+      const insertIndex = insertBefore ? targetIndex : targetIndex + 1;
+      filtered.splice(insertIndex, 0, draggedId);
+
+      const total = filtered.length;
+      filtered.forEach((id, index) => {
+        state.layers[id].order = total - 1 - index;
+      });
+
+      pushHistory();
+      renderAll();
+      setStatus("图层顺序已更新（上方图层显示在最前面）", true);
+
+    });
 
     const row = document.createElement("div");
     row.className = "layer-row";
 
+    const leftGroup = document.createElement("div");
+    leftGroup.style.cssText = "display:flex;align-items:center;gap:10px;";
+
+    const dragHandle = document.createElement("span");
+    dragHandle.className = "layer-drag-handle";
+    dragHandle.textContent = "⠿";
+    dragHandle.title = "拖拽排序";
+
+    const colorInput = document.createElement("input");
+    colorInput.type = "color";
+    colorInput.value = layerState.color || "#888888";
+    colorInput.className = "layer-color-input";
+    colorInput.title = "设置图层颜色";
+    colorInput.addEventListener("input", (event) => {
+      layerState.color = event.target.value;
+      state.objects.filter((obj) => obj.layerId === layerState.id).forEach((obj) => {
+        obj.color = event.target.value;
+      });
+      renderObjects();
+      renderOverlay();
+    });
+    colorInput.addEventListener("change", (event) => {
+      layerState.color = event.target.value;
+      state.objects.filter((obj) => obj.layerId === layerState.id).forEach((obj) => {
+        obj.color = event.target.value;
+      });
+      pushHistory();
+      renderAll();
+    });
+
     const title = document.createElement("label");
     title.className = "layer-title";
-
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.checked = layerState.visible;
@@ -1320,21 +2080,20 @@ function renderLayerPanel() {
       pushHistory();
       renderAll();
     });
-
     const titleText = document.createElement("span");
     titleText.textContent = layerState.name;
     title.append(checkbox, titleText);
 
+    leftGroup.append(dragHandle, colorInput, title);
+
     const count = document.createElement("span");
     count.className = "layer-count";
     count.textContent = `${objects.length} 个对象`;
-
-    row.append(title, count);
+    row.append(leftGroup, count);
     wrapper.appendChild(row);
 
     const list = document.createElement("div");
     list.className = "object-list";
-
     if (!objects.length) {
       const empty = document.createElement("div");
       empty.className = "empty-text";
@@ -1343,31 +2102,28 @@ function renderLayerPanel() {
     }
 
     objects.forEach((object) => {
-      const item = document.createElement("button");
-      item.className = `object-item${isSelected(object.id) ? " active" : ""}`;
-      item.type = "button";
-      item.textContent = object.name;
-
-      const meta = document.createElement("small");
-      meta.textContent = `${TYPE_META[object.type].name} · 高度 ${object.height}`;
-      item.appendChild(meta);
-
-      item.addEventListener("click", (event) => {
-        const additive = event.shiftKey || state.modifiers.shift;
-        state.activeTool = "edit";
-        applySelectionFromClick(object.id, additive);
-        clearPointSelection();
-        renderAll();
-        setStatus(additive ? getSelectionSummary() : `已进入编辑模式：${object.name}`, true);
-      });
-
-      list.appendChild(item);
+      list.appendChild(createLayerObjectButton(
+        object.name,
+        `${TYPE_META[object.type].name} · 高度 ${object.height}`,
+        isSelected(object.id),
+        (event) => {
+          const additive = event.shiftKey || state.modifiers.shift;
+          state.activeTool = "edit";
+          applySelectionFromClick(object.id, additive);
+          clearPointSelection();
+          renderAll();
+          setStatus(additive ? getSelectionSummary() : `已进入编辑模式：${object.name}`, true);
+        }
+      ));
     });
 
     wrapper.appendChild(list);
     layerPanel.appendChild(wrapper);
   });
+
+  layerPanel.appendChild(renderExternalLayerSection());
 }
+
 
 function renderPanels() {
   renderPropertyPanel();
@@ -1376,30 +2132,43 @@ function renderPanels() {
 
 function updateToolButtons() {
   toolButtons.forEach((button) => {
-    button.classList.toggle("active", button.dataset.tool === state.activeTool);
+    button.classList.toggle("active", button.dataset.tool === state.activeTool || (button.id === "toggleArtPanelBtn" && artLibPanel.style.display !== "none"));
   });
-
   transformButtons.forEach((button) => {
     button.classList.toggle("active", button.dataset.transform === state.transformMode);
   });
-
   finishDrawBtn.disabled = state.activeTool === "edit" || !state.draft.points.length;
   setStatus(getSelectionSummary());
 }
 
-function renderAll() {
+function renderAll({ preserveView = false } = {}) {
   syncInputsFromState();
-  renderCanvasMeta();
-  renderRefImage();
+  renderCanvasMeta({ preserveView });
+  renderMapBackground();
   buildGrid();
+  renderExternalRefs();
   renderObjects();
   renderOverlay();
+  renderSceneOverlay();
   renderPanels();
   updateToolButtons();
   undoBtn.disabled = state.history.length <= 1;
-  // 刷新元素库面板（仅在可见时）
   if (artLibPanel && artLibPanel.style.display !== "none") {
     renderArtLibPanel();
+  }
+  ensureInitialViewport();
+}
+
+function enterEditMode(targetIds = state.selectedObjectIds, statusMessage) {
+  state.activeTool = "edit";
+  state.draft.points = [];
+  state.draft.cursor = null;
+  clearExternalSelection();
+  setSelectedIds(targetIds);
+  clearPointSelection();
+  renderAll();
+  if (statusMessage) {
+    setStatus(statusMessage, true);
   }
 }
 
@@ -1408,7 +2177,6 @@ function setActiveTool(tool, clearDraft = true) {
     state.draft.points = [];
     state.draft.cursor = null;
   }
-
   state.activeTool = tool;
   if (tool !== "edit") {
     clearSelection();
@@ -1429,30 +2197,28 @@ function finalizeDrawing() {
 
   const toolMeta = TYPE_META[state.activeTool];
   const requiredPoints = toolMeta.shape === "polygon" ? 3 : 2;
-
   if (state.draft.points.length < requiredPoints) {
     setStatus(`至少需要 ${requiredPoints} 个点才能生成${toolMeta.name}`, true);
     return;
   }
 
   const object = {
-    id: `obj-${objectSeed++}`,
+    id: makeId("obj", objectSeed++),
     name: makeObjectName(state.activeTool),
     type: state.activeTool,
     layerId: toolMeta.layerId,
-    color: toolMeta.color,
+    color: state.layers[toolMeta.layerId]?.color || toolMeta.color,
     height: state.draftDefaults.height,
     points: deepClone(state.draft.points),
   };
 
-  const currentTool = state.activeTool;
   state.layers[object.layerId].visible = true;
   state.objects.push(object);
-  // 保持当前绘制工具不变，方便用户继续绘制新的图形
   state.draft.points = [];
   state.draft.cursor = null;
   clearSelection();
   pushHistory();
+
   renderAll();
   setStatus(`已创建${object.name}，可继续绘制`, true);
 }
@@ -1473,7 +2239,6 @@ function deleteSelectedObjects() {
   if (!selectedObjects.length) {
     return;
   }
-
   const selectedIds = new Set(state.selectedObjectIds);
   state.objects = state.objects.filter((item) => !selectedIds.has(item.id));
   clearSelection();
@@ -1482,17 +2247,105 @@ function deleteSelectedObjects() {
   setStatus(`已删除 ${selectedObjects.length} 个对象`, true);
 }
 
+function deleteSelectedExternalRefs() {
+  const selectedRefs = getSelectedExternalRefs();
+  if (!selectedRefs.length) {
+    return;
+  }
+  const removeIds = new Set(selectedRefs.map((ref) => ref.id));
+  state.externalRefs = state.externalRefs.filter((ref) => !removeIds.has(ref.id));
+  cleanupExternalGroups();
+  clearExternalSelection();
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(`已删除 ${selectedRefs.length} 张外部参考图`, true);
+}
+
+function canUngroupSelectedExternalRefs() {
+  const selectedRefs = getSelectedExternalRefs();
+  if (!selectedRefs.length) {
+    return false;
+  }
+  const groupIds = getSelectedExternalGroupIds();
+  if (groupIds.length !== 1) {
+    return false;
+  }
+  const members = getExternalGroupMembers(groupIds[0]);
+  return members.length === selectedRefs.length;
+}
+
+function ungroupSelectedExternalRefs() {
+  if (!canUngroupSelectedExternalRefs()) {
+    setStatus("当前选择无法直接解组，请先选中完整的一组外图", true);
+    return;
+  }
+  const groupId = getSelectedExternalGroupIds()[0];
+  const group = getExternalGroupById(groupId);
+  getSelectedExternalRefs().forEach((ref) => {
+    ref.groupId = null;
+  });
+  cleanupExternalGroups();
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(`已解组：${group?.name || "外图组"}`, true);
+}
+
+function groupSelectedExternalRefs() {
+  const selectedRefs = getSelectedExternalRefs();
+  if (selectedRefs.length < 2) {
+    setStatus("至少需要选择 2 张外部参考图才能打组", true);
+    return;
+  }
+
+  const groupId = makeId("ext-group", externalGroupSeed++);
+  const group = {
+    id: groupId,
+    name: `外图组 ${state.externalRefGroups.length + 1}`,
+  };
+
+  selectedRefs.forEach((ref) => {
+    ref.groupId = groupId;
+  });
+  state.externalRefGroups.push(group);
+  cleanupExternalGroups();
+  setSelectedExternalRefIds(selectedRefs.map((ref) => ref.id));
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(`已将 ${selectedRefs.length} 张外部参考图编为一组`, true);
+}
+
+function toggleExternalGrouping() {
+  if (!state.selectedExternalRefIds.length) {
+    return;
+  }
+  if (canUngroupSelectedExternalRefs()) {
+    ungroupSelectedExternalRefs();
+    return;
+  }
+  groupSelectedExternalRefs();
+}
+
+function removeDuplicatePoints(points, threshold = 0.5) {
+  if (points.length < 2) {
+    return points;
+  }
+  const result = [points[0]];
+  for (let i = 1; i < points.length; i += 1) {
+    if (pointDistance(points[i], result[result.length - 1]) > threshold) {
+      result.push(points[i]);
+    }
+  }
+  return result;
+}
+
 function mergeSelectedObjects() {
   const selectedObjects = getSelectedObjects();
   if (selectedObjects.length < 2) {
     setStatus("至少需要选中 2 个对象才能合并", true);
     return;
   }
-
-  // 检查是否同一类型
   const primaryType = selectedObjects[0].type;
-  const allSameType = selectedObjects.every((obj) => obj.type === primaryType);
-  if (!allSameType) {
+  if (!selectedObjects.every((obj) => obj.type === primaryType)) {
     setStatus("只能合并相同类型的对象", true);
     return;
   }
@@ -1502,86 +2355,56 @@ function mergeSelectedObjects() {
   const baseObject = selectedObjects[0];
 
   if (isPolygon) {
-    // polygon 合并：使用多子路径方式，每个原始形状作为独立子路径
-    // 这样不会产生连接线
     const allSubPaths = [];
-
     selectedObjects.forEach((obj) => {
       if (obj.subPaths && obj.subPaths.length) {
-        // 如果对象已经有子路径，展开它
-        obj.subPaths.forEach((sp) => {
-          allSubPaths.push(deepClone(sp));
-        });
+        obj.subPaths.forEach((sp) => allSubPaths.push(removeDuplicatePoints(deepClone(sp))));
       } else {
-        // 普通对象的 points 作为一个子路径
-        allSubPaths.push(deepClone(obj.points));
+        allSubPaths.push(removeDuplicatePoints(deepClone(obj.points)));
       }
     });
-
-    // subPaths 存储各独立子路径
     baseObject.subPaths = allSubPaths;
-    // points 扁平化存储所有点（用于 BBox 计算、点编辑等）
     baseObject.points = allSubPaths.flat();
   } else {
-    // polyline 合并：找到最佳端点连接方式拼接
     let currentPoints = deepClone(baseObject.points);
-
-    for (let i = 1; i < selectedObjects.length; i++) {
-      const otherPoints = deepClone(selectedObjects[i].points);
-      currentPoints = mergePolylinePoints(currentPoints, otherPoints);
+    for (let i = 1; i < selectedObjects.length; i += 1) {
+      currentPoints = mergePolylinePoints(currentPoints, deepClone(selectedObjects[i].points));
     }
-
-    baseObject.points = currentPoints;
+    baseObject.points = removeDuplicatePoints(currentPoints);
   }
 
   baseObject.name = `${TYPE_META[primaryType].name}（合并）`;
-
-  // 删除其余被合并的对象
   const removeIds = new Set(selectedObjects.slice(1).map((obj) => obj.id));
   state.objects = state.objects.filter((item) => !removeIds.has(item.id));
-
   setSelectedIds([baseObject.id]);
   clearPointSelection();
   pushHistory();
   renderAll();
-  setStatus(`已合并 ${selectedObjects.length} 个${TYPE_META[primaryType].name}为一个对象（${baseObject.points.length} 个顶点）`, true);
+  const removedCount = selectedObjects.reduce((sum, obj) => sum + obj.points.length, 0) - baseObject.points.length;
+  const msg = `已合并 ${selectedObjects.length} 个${TYPE_META[primaryType].name}` + (removedCount > 0 ? `，优化掉 ${removedCount} 个重叠点` : "");
+  setStatus(msg, true);
 }
 
-// 将子路径的点索引映射：给定扁平 points 数组中的 index，找到对应的 subPath 和局部 index
-function getSubPathMapping(subPaths) {
-  const mapping = [];
-  let offset = 0;
-  subPaths.forEach((sp, spIndex) => {
-    sp.forEach((pt, ptIndex) => {
-      mapping.push({ subPathIndex: spIndex, localIndex: ptIndex, globalIndex: offset + ptIndex });
-    });
-    offset += sp.length;
-  });
-  return mapping;
-}
 
-// 从 subPaths 重建扁平 points 数组
 function flattenSubPaths(subPaths) {
   return subPaths.flat();
 }
 
-// 将扁平 points 同步回 subPaths（当顶点被编辑后）
 function syncSubPathsFromPoints(object) {
   if (!object.subPaths || !object.subPaths.length) {
     return;
   }
   let offset = 0;
   object.subPaths.forEach((sp) => {
-    for (let i = 0; i < sp.length; i++) {
-      if (offset + i < object.points.length) {
-        sp[i] = object.points[offset + i];
+    for (let index = 0; index < sp.length; index += 1) {
+      if (offset + index < object.points.length) {
+        sp[index] = object.points[offset + index];
       }
     }
     offset += sp.length;
   });
 }
 
-// 生成 SVG path d 属性：多个子路径
 function subPathsToPathD(subPaths, closed) {
   return subPaths.map((sp) => {
     if (!sp.length) return "";
@@ -1591,39 +2414,35 @@ function subPathsToPathD(subPaths, closed) {
   }).join(" ");
 }
 
-// 合并两条折线的点序列：找最佳端点连接
 function mergePolylinePoints(pointsA, pointsB) {
-  // 4 种连接方式：A尾-B头, A尾-B尾, A头-B头, A头-B尾
   const aHead = pointsA[0];
   const aTail = pointsA[pointsA.length - 1];
   const bHead = pointsB[0];
   const bTail = pointsB[pointsB.length - 1];
-
+  const threshold = 0.5;
   const options = [
     { dist: pointDistance(aTail, bHead), mode: "tail-head" },
     { dist: pointDistance(aTail, bTail), mode: "tail-tail" },
     { dist: pointDistance(aHead, bHead), mode: "head-head" },
     { dist: pointDistance(aHead, bTail), mode: "head-tail" },
   ];
-
   options.sort((a, b) => a.dist - b.dist);
-  const best = options[0].mode;
-
+  const best = options[0];
   const cloneA = deepClone(pointsA);
   const cloneB = deepClone(pointsB);
-
-  if (best === "tail-head") {
-    return [...cloneA, ...cloneB];
+  const overlap = best.dist <= threshold;
+  if (best.mode === "tail-head") return [...cloneA, ...(overlap ? cloneB.slice(1) : cloneB)];
+  if (best.mode === "tail-tail") {
+    const reversed = cloneB.reverse();
+    return [...cloneA, ...(overlap ? reversed.slice(1) : reversed)];
   }
-  if (best === "tail-tail") {
-    return [...cloneA, ...cloneB.reverse()];
+  if (best.mode === "head-head") {
+    const reversed = cloneA.reverse();
+    return [...reversed, ...(overlap ? cloneB.slice(1) : cloneB)];
   }
-  if (best === "head-head") {
-    return [...cloneA.reverse(), ...cloneB];
-  }
-  // head-tail
-  return [...cloneB, ...cloneA];
+  return [...cloneB, ...(overlap ? cloneA.slice(1) : cloneA)];
 }
+
 
 function deleteSelectedPoints() {
   if (!state.selectedPointKeys.length) {
@@ -1650,28 +2469,22 @@ function deleteSelectedPoints() {
     if (!object) {
       return;
     }
-
     const minPoints = TYPE_META[object.type].shape === "polygon" ? 3 : 2;
 
     if (object.subPaths && object.subPaths.length) {
-      // 有子路径的对象：需要在各子路径中删除对应点
       let globalOffset = 0;
       const newSubPaths = [];
-
       object.subPaths.forEach((sp) => {
         const newSp = sp.filter((_, localIdx) => !pointIndexes.has(globalOffset + localIdx));
         globalOffset += sp.length;
-        // 只保留至少有 minPoints 个点的子路径
         if (newSp.length >= minPoints) {
           newSubPaths.push(newSp);
         }
       });
-
       if (!newSubPaths.length) {
         blockedNames.push(object.name);
         return;
       }
-
       object.subPaths = newSubPaths;
       object.points = flattenSubPaths(newSubPaths);
       deletedCount += pointIndexes.size;
@@ -1680,26 +2493,18 @@ function deleteSelectedPoints() {
         blockedNames.push(object.name);
         return;
       }
-
       object.points = object.points.filter((_, index) => !pointIndexes.has(index));
       deletedCount += pointIndexes.size;
     }
   });
 
   clearPointSelection();
-
   if (deletedCount) {
     pushHistory();
     renderAll();
-    setStatus(
-      blockedNames.length
-        ? `已删除 ${deletedCount} 个点；${blockedNames.join("、")} 因最少点数限制未删除`
-        : `已删除 ${deletedCount} 个点`,
-      true
-    );
+    setStatus(blockedNames.length ? `已删除 ${deletedCount} 个点；${blockedNames.join("、")} 因最少点数限制未删除` : `已删除 ${deletedCount} 个点`, true);
     return;
   }
-
   renderAll();
   if (blockedNames.length) {
     setStatus(`${blockedNames.join("、")} 因最少点数限制无法删除点`, true);
@@ -1710,7 +2515,6 @@ function undo() {
   if (state.history.length <= 1) {
     return;
   }
-
   state.history.pop();
   restoreSnapshot(state.history[state.history.length - 1]);
   setStatus("已撤销上一步操作", true);
@@ -1731,43 +2535,23 @@ function applySettings() {
   const scaleY = newSize.height / oldSize.height;
 
   state.objects.forEach((object) => {
-    object.points = object.points.map((point) =>
-      roundPoint({
-        x: point.x * scaleX,
-        y: point.y * scaleY,
-      })
-    );
-    // 同步 subPaths
+    object.points = object.points.map((point) => roundPoint({ x: point.x * scaleX, y: point.y * scaleY }));
     if (object.subPaths) {
-      object.subPaths = object.subPaths.map((sp) =>
-        sp.map((point) =>
-          roundPoint({
-            x: point.x * scaleX,
-            y: point.y * scaleY,
-          })
-        )
-      );
+      object.subPaths = object.subPaths.map((sp) => sp.map((point) => roundPoint({ x: point.x * scaleX, y: point.y * scaleY })));
     }
   });
 
-  state.draft.points = state.draft.points.map((point) =>
-    roundPoint({
-      x: point.x * scaleX,
-      y: point.y * scaleY,
-    })
-  );
-
+  state.draft.points = state.draft.points.map((point) => roundPoint({ x: point.x * scaleX, y: point.y * scaleY }));
   state.config = nextConfig;
   state.draft.cursor = null;
   pushHistory();
-  renderAll();
+  renderAll({ preserveView: true });
   setStatus("地图参数已更新，网格数量已按格子大小自动重算", true);
 }
 
 function setCanvasZoom(nextZoom, focusClientX, focusClientY) {
   const previousZoom = state.view.zoom;
   const clampedZoom = clamp(nextZoom, 0.35, 4);
-
   if (Math.abs(clampedZoom - previousZoom) < 0.001) {
     return;
   }
@@ -1788,22 +2572,23 @@ function setCanvasZoom(nextZoom, focusClientX, focusClientY) {
 
 function handleCanvasWheel(event) {
   event.preventDefault();
-  const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+  const factor = event.deltaY < 0 ? 1.06 : 1 / 1.06;
   setCanvasZoom(state.view.zoom * factor, event.clientX, event.clientY);
 }
 
-function exportScene() {
 
+function exportScene() {
   const metrics = getGridMetrics(state.config);
   const payload = {
     app: "game-level-topview-editor",
-    version: "1.3.0",
+    version: "2.0.0",
     exportedAt: new Date().toISOString(),
     config: {
       ...state.config,
       cols: metrics.cols,
       rows: metrics.rows,
     },
+    scene: state.scene,
     editor: {
       activeTool: state.activeTool,
       transformMode: state.transformMode,
@@ -1813,6 +2598,9 @@ function exportScene() {
       name: state.layers[layer.id].name,
       visible: state.layers[layer.id].visible,
     })),
+    mapBackground: state.mapBackground,
+    externalRefGroups: state.externalRefGroups,
+    externalRefs: state.externalRefs,
     objects: state.objects,
   };
 
@@ -1835,7 +2623,6 @@ function startObjectTransform(event) {
   if (!selectedObjects.length) {
     return;
   }
-
   clearPointSelection();
   const startPoint = getSvgPoint(event);
   const center = computeCenter(collectSelectedObjectPoints());
@@ -1855,7 +2642,6 @@ function startPointMove(event) {
   if (!state.selectedPointKeys.length) {
     return;
   }
-
   const relatedObjectIds = Array.from(new Set(state.selectedPointKeys.map((key) => parsePointKey(key)?.objectId).filter(Boolean)));
   pointerState = {
     type: "move-points",
@@ -1882,86 +2668,136 @@ function startCanvasPan(event) {
 function startMarquee(event) {
   const start = getSvgPoint(event);
   const mode = state.selectedObjectIds.length ? "points" : "objects";
-  state.marquee = {
-    start,
-    current: start,
-    mode,
-  };
-  pointerState = {
-    type: "marquee",
-    mode,
-    start,
-    moved: false,
-  };
+  state.marquee = { start, current: start, mode };
+  pointerState = { type: "marquee", mode, start, moved: false };
   renderOverlay();
 }
+
+function startExternalMarquee(event) {
+  const start = getScenePoint(event);
+  state.externalMarquee = { start, current: start };
+  pointerState = { type: "external-marquee", start, moved: false };
+  renderSceneOverlay();
+}
+
+function startExternalSelectionAndTransform(event, refId) {
+  const ref = getExternalRefById(refId);
+  if (!ref) {
+    return;
+  }
+
+  const additive = event.shiftKey || state.modifiers.shift;
+  if (additive) {
+    const ids = new Set(state.selectedExternalRefIds);
+    const targetIds = ref.groupId ? getExternalGroupMembers(ref.groupId).map((item) => item.id) : [ref.id];
+    const alreadySelected = targetIds.every((id) => ids.has(id));
+    if (alreadySelected) {
+      targetIds.forEach((id) => ids.delete(id));
+    } else {
+      targetIds.forEach((id) => ids.add(id));
+    }
+    setSelectedExternalRefIds([...ids]);
+  } else if (!isExternalSelected(ref.id) || (ref.groupId && !isWholeGroupSelected(ref.groupId)) || (!ref.groupId && state.selectedExternalRefIds.length !== 1)) {
+    setSelectedExternalRefIds([ref.id]);
+  }
+
+  const selectedRefs = getSelectedExternalRefs();
+  if (!selectedRefs.length) {
+    renderAll();
+    return;
+  }
+
+  pointerState = {
+    type: "move-external",
+    startPoint: getScenePoint(event),
+    initialRefs: Object.fromEntries(selectedRefs.map((item) => [item.id, deepClone({ x: item.x, y: item.y, width: item.width, height: item.height })])),
+    moved: false,
+  };
+
+  renderSceneOverlay();
+  renderPanels();
+  updateToolButtons();
+}
+
+
+function startExternalResizeFromHandle(event, handleId) {
+  const selectedRefs = getSelectedExternalRefs();
+  if (!selectedRefs.length) {
+    return;
+  }
+  const bbox = computeExternalSelectionBBox(selectedRefs);
+  const handle = getExternalResizeHandles(bbox).find((item) => item.id === handleId);
+  if (!handle) {
+    return;
+  }
+  const minScale = selectedRefs.reduce((currentMin, ref) => {
+    const widthRatio = EXTERNAL_REF_MIN_SIZE / Math.max(ref.width, 1);
+    const heightRatio = EXTERNAL_REF_MIN_SIZE / Math.max(ref.height, 1);
+    return Math.max(currentMin, widthRatio, heightRatio);
+  }, 0.08);
+  const startPoint = getScenePoint(event);
+  pointerState = {
+    type: "scale-external",
+    anchor: handle.anchor,
+    startPoint,
+    initialRefs: Object.fromEntries(selectedRefs.map((item) => [item.id, deepClone({ x: item.x, y: item.y, width: item.width, height: item.height })])),
+    initialDistance: Math.max(pointDistance(startPoint, handle.anchor), 1),
+    minScale,
+    moved: false,
+  };
+}
+
+
 
 function insertPointOnNearestEdge(objectId, cursorPoint) {
   const object = getObjectById(objectId);
   if (!object || object.points.length < 2) {
     return null;
   }
-
   const isClosed = TYPE_META[object.type].shape === "polygon";
 
   if (object.subPaths && object.subPaths.length) {
-    // 有子路径的对象：在每个子路径中找最近的边
     let best = null;
     let bestSpIndex = -1;
     let bestLocalInsertIndex = -1;
 
-    let globalOffset = 0;
     object.subPaths.forEach((sp, spIndex) => {
       const segCount = isClosed ? sp.length : sp.length - 1;
-      for (let i = 0; i < segCount; i++) {
-        const start = sp[i];
-        const end = sp[(i + 1) % sp.length];
+      for (let index = 0; index < segCount; index += 1) {
+        const start = sp[index];
+        const end = sp[(index + 1) % sp.length];
         const projected = projectPointToSegment(cursorPoint, start, end);
         if (!best || projected.distance < best.distance) {
-          best = {
-            distance: projected.distance,
-            projection: projected.projection,
-          };
+          best = { distance: projected.distance, projection: projected.projection };
           bestSpIndex = spIndex;
-          bestLocalInsertIndex = i + 1;
+          bestLocalInsertIndex = index + 1;
         }
       }
-      globalOffset += sp.length;
     });
 
     if (!best || best.distance > 16) {
       return null;
     }
 
-    // 在对应子路径中插入点
     const newPoint = roundPoint(clampPoint(best.projection));
     object.subPaths[bestSpIndex].splice(bestLocalInsertIndex, 0, newPoint);
-    // 重建 points
     object.points = flattenSubPaths(object.subPaths);
-    // 计算全局索引
     let globalInsertIndex = 0;
-    for (let s = 0; s < bestSpIndex; s++) {
-      globalInsertIndex += object.subPaths[s].length;
+    for (let index = 0; index < bestSpIndex; index += 1) {
+      globalInsertIndex += object.subPaths[index].length;
     }
-    // 注意：因为已经插入了，所以 bestLocalInsertIndex 现在就是正确的局部索引
     globalInsertIndex += bestLocalInsertIndex;
     return globalInsertIndex;
   }
 
   let best = null;
   const segmentCount = isClosed ? object.points.length : object.points.length - 1;
-
   for (let index = 0; index < segmentCount; index += 1) {
     const start = object.points[index];
     const end = object.points[(index + 1) % object.points.length];
     const projected = projectPointToSegment(cursorPoint, start, end);
-
     if (!best || projected.distance < best.distance) {
-      best = {
-        distance: projected.distance,
-        insertIndex: index + 1,
-        projection: projected.projection,
-      };
+      best = { distance: projected.distance, insertIndex: index + 1, projection: projected.projection };
     }
   }
 
@@ -1977,7 +2813,6 @@ function applyObjectTransform(currentPoint) {
   if (!pointerState) {
     return;
   }
-
   const selectedObjects = getSelectedObjects();
   if (!selectedObjects.length) {
     return;
@@ -2019,36 +2854,62 @@ function applyObjectTransform(currentPoint) {
   }
 }
 
+function applyExternalTransform(currentPoint) {
+  if (!pointerState) {
+    return;
+  }
+  const selectedRefs = getSelectedExternalRefs();
+  if (!selectedRefs.length) {
+    return;
+  }
+
+  if (pointerState.type === "move-external") {
+    const dx = currentPoint.x - pointerState.startPoint.x;
+    const dy = currentPoint.y - pointerState.startPoint.y;
+    selectedRefs.forEach((ref) => {
+      const initial = pointerState.initialRefs[ref.id];
+      ref.x = Number((initial.x + dx).toFixed(2));
+      ref.y = Number((initial.y + dy).toFixed(2));
+    });
+    pointerState.moved = pointerState.moved || Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2;
+    return;
+  }
+
+  if (pointerState.type === "scale-external") {
+    const currentDistance = Math.max(pointDistance(currentPoint, pointerState.anchor), 1);
+    const scale = clamp(currentDistance / pointerState.initialDistance, pointerState.minScale || 0.08, 8);
+    selectedRefs.forEach((ref) => {
+      const initial = pointerState.initialRefs[ref.id];
+      ref.width = Number((initial.width * scale).toFixed(2));
+      ref.height = Number((initial.height * scale).toFixed(2));
+      ref.x = Number((pointerState.anchor.x + (initial.x - pointerState.anchor.x) * scale).toFixed(2));
+      ref.y = Number((pointerState.anchor.y + (initial.y - pointerState.anchor.y) * scale).toFixed(2));
+    });
+    pointerState.moved = pointerState.moved || Math.abs(scale - 1) > 0.002;
+  }
+}
+
+
 function applyPointMove(currentPoint) {
   if (!pointerState || pointerState.type !== "move-points") {
     return;
   }
-
   const dx = currentPoint.x - pointerState.startPoint.x;
   const dy = currentPoint.y - pointerState.startPoint.y;
-
   pointerState.pointKeys.forEach((key) => {
     const parsed = parsePointKey(key);
     if (!parsed) {
       return;
     }
-
     const object = getObjectById(parsed.objectId);
     const originalPoints = pointerState.initialObjects[parsed.objectId];
     if (!object || !originalPoints || !originalPoints[parsed.pointIndex]) {
       return;
     }
-
     const originalPoint = originalPoints[parsed.pointIndex];
-    object.points[parsed.pointIndex] = roundPoint(
-      clampPoint({
-        x: originalPoint.x + dx,
-        y: originalPoint.y + dy,
-      })
-    );
+    object.points[parsed.pointIndex] = roundPoint(clampPoint({ x: originalPoint.x + dx, y: originalPoint.y + dy }));
     syncSubPathsFromPoints(object);
   });
-
   pointerState.moved = pointerState.moved || Math.abs(dx) > 0.2 || Math.abs(dy) > 0.2;
 }
 
@@ -2060,7 +2921,6 @@ function cancelPointEditByAlt(showMessage = true) {
     }
     return;
   }
-
   Object.entries(pointerState.initialObjects).forEach(([objectId, points]) => {
     const object = getObjectById(objectId);
     if (object) {
@@ -2068,10 +2928,8 @@ function cancelPointEditByAlt(showMessage = true) {
       syncSubPathsFromPoints(object);
     }
   });
-
   pointerState = null;
   renderAll();
-
   if (showMessage) {
     setStatus("按住 Alt 时已禁止顶点编辑", true);
   }
@@ -2081,7 +2939,6 @@ function finishPointerInteraction() {
   if (!pointerState) {
     return;
   }
-
   const { type, moved } = pointerState;
 
   if (type === "pan-canvas") {
@@ -2096,7 +2953,6 @@ function finishPointerInteraction() {
   if (type === "continuous-draw") {
     pointerState = null;
     suppressNextCanvasClick = true;
-    // 松开鼠标后自动完成绘制
     finalizeDrawing();
     return;
   }
@@ -2108,8 +2964,14 @@ function finishPointerInteraction() {
     return;
   }
 
+  if (type === "external-marquee") {
+    finalizeExternalMarqueeSelection();
+    suppressNextCanvasClick = true;
+    pointerState = null;
+    return;
+  }
+
   if (moved) {
-    // 同步 subPaths 以保持数据一致
     getSelectedObjects().forEach((obj) => syncSubPathsFromPoints(obj));
     pushHistory();
     renderPanels();
@@ -2118,19 +2980,21 @@ function finishPointerInteraction() {
       "rotate-objects": "对象已旋转",
       "scale-objects": "对象已缩放",
       "move-points": "对象顶点已更新",
+      "move-external": "外部参考图已移动",
+      "scale-external": "外部参考图已缩放",
     };
     setStatus(messageMap[type] || "编辑已更新", true);
   }
 
+  const preserveView = type === "move-external" || type === "scale-external";
   pointerState = null;
-  renderAll();
+  renderAll({ preserveView });
 }
 
 function finalizeMarqueeSelection() {
   if (!state.marquee) {
     return;
   }
-
   const rect = getRectFromPoints(state.marquee.start, state.marquee.current);
   const additive = state.modifiers.shift;
 
@@ -2153,10 +3017,7 @@ function finalizeMarqueeSelection() {
     setSelectedPointKeys(additive ? [...state.selectedPointKeys, ...pointKeys] : pointKeys);
     state.marquee = null;
     renderAll();
-    setStatus(
-      pointKeys.length ? `已框选 ${pointKeys.length} 个点` : additive ? getSelectionSummary() : "框选范围内没有点",
-      true
-    );
+    setStatus(pointKeys.length ? `已框选 ${pointKeys.length} 个点` : additive ? getSelectionSummary() : "框选范围内没有点", true);
     return;
   }
 
@@ -2174,7 +3035,6 @@ function finalizeMarqueeSelection() {
     return;
   }
 
-  // 框选只允许同一类型：以框中第一个对象的类型为准，过滤掉其他类型
   const primaryType = hitObjects[0].type;
   const sameTypeObjects = hitObjects.filter((object) => object.type === primaryType);
   const filteredCount = hitObjects.length - sameTypeObjects.length;
@@ -2192,16 +3052,47 @@ function finalizeMarqueeSelection() {
   setStatus(msg, true);
 }
 
-function handleCanvasClick(event) {
-  if (suppressNextCanvasClick) {
-    suppressNextCanvasClick = false;
+function finalizeExternalMarqueeSelection() {
+  if (!state.externalMarquee) {
+    return;
+  }
+  const rect = getRectFromPoints(state.externalMarquee.start, state.externalMarquee.current);
+  const additive = state.modifiers.shift;
+
+  if (rect.width < 3 && rect.height < 3) {
+    state.externalMarquee = null;
+    renderSceneOverlay();
     return;
   }
 
-  // 绘制模式现在通过按住左键拖拽完成，点击不再添加点
-  if (state.activeTool === "edit") {
+  const hitIds = state.externalRefs
+    .filter((ref) => bboxIntersectsRect(getExternalRefRect(ref), rect))
+    .flatMap((ref) => (ref.groupId ? getExternalGroupMembers(ref.groupId).map((item) => item.id) : [ref.id]));
+
+  state.externalMarquee = null;
+
+  if (!hitIds.length) {
+    if (!additive) {
+      clearExternalSelection();
+    }
+    renderAll();
+    setStatus(additive ? getSelectionSummary() : "框选范围内没有外部参考图", true);
     return;
   }
+
+  setSelectedExternalRefIds(additive ? [...state.selectedExternalRefIds, ...hitIds] : hitIds);
+  renderAll();
+  setStatus(`已框选 ${getSelectedExternalRefs().length} 张外部参考图`, true);
+}
+
+function handleCanvasClick() {
+  if (suppressNextCanvasClick) {
+    suppressNextCanvasClick = false;
+  }
+}
+
+function findExternalRefIdFromTarget(target) {
+  return target?.closest?.("[data-external-ref-id]")?.dataset?.externalRefId || null;
 }
 
 function handleEditorPointerDown(event) {
@@ -2217,40 +3108,59 @@ function handleEditorPointerDown(event) {
     return;
   }
 
+
+  const scenePoint = getScenePoint(event);
+
+  const insideMap = isScenePointInsideMap(scenePoint);
+  const externalRefId = findExternalRefIdFromTarget(event.target);
+
   if (state.activeTool === "edit" && state.modifiers.q) {
     event.preventDefault();
-    startMarquee(event);
+    if (externalRefId || !insideMap || state.selectedExternalRefIds.length) {
+      startExternalMarquee(event);
+    } else {
+      startMarquee(event);
+    }
+    return;
+  }
+
+  if (externalRefId) {
+    event.preventDefault();
+    startExternalSelectionAndTransform(event, externalRefId);
     return;
   }
 
   if (state.activeTool === "edit") {
+    clearExternalSelection();
     if (!(event.shiftKey || state.modifiers.shift)) {
-      clearSelection();
+      clearMapSelection();
+      renderAll();
+    } else if (state.selectedExternalRefIds.length) {
       renderAll();
     }
     return;
   }
 
-  // 绘制工具模式：按住左键开始持续绘制
-  if (state.activeTool !== "edit") {
-    event.preventDefault();
-    const point = getSvgPoint(event);
-    state.draft.points = [point];
-    state.draft.cursor = point;
-    pointerState = {
-      type: "continuous-draw",
-      lastPoint: point,
-      moved: false,
-    };
-    renderOverlay();
-    updateToolButtons();
+  if (!insideMap) {
+    setStatus("请在绘制区域内开始绘制", true);
     return;
   }
+
+  event.preventDefault();
+  const point = clampPoint(sceneToMapPoint(scenePoint));
+  state.draft.points = [point];
+  state.draft.cursor = point;
+  pointerState = {
+    type: "continuous-draw",
+    lastPoint: point,
+    moved: false,
+  };
+  renderOverlay();
+  updateToolButtons();
 }
 
-function handleEditorPointerMove(event) {
-  // 持续绘制和其他交互由 handleGlobalPointerMove 处理
-  // 此处不再需要额外逻辑
+function handleEditorPointerMove() {
+  // 保留占位，实际逻辑走全局 pointermove
 }
 
 function handleGlobalPointerMove(event) {
@@ -2268,7 +3178,8 @@ function handleGlobalPointerMove(event) {
   }
 
   if (pointerState.type === "continuous-draw") {
-    const currentPoint = getSvgPoint(event);
+    const currentScenePoint = getScenePoint(event);
+    const currentPoint = clampPoint(sceneToMapPoint(currentScenePoint));
     const minDistance = 8;
     if (pointDistance(currentPoint, pointerState.lastPoint) >= minDistance) {
       state.draft.points.push(currentPoint);
@@ -2287,15 +3198,29 @@ function handleGlobalPointerMove(event) {
     return;
   }
 
+  if (pointerState.type === "external-marquee") {
+    state.externalMarquee.current = getScenePoint(event);
+    pointerState.moved = true;
+    renderSceneOverlay();
+    return;
+  }
+
   if (pointerState.type === "move-points") {
     if (state.modifiers.alt || event.altKey) {
       cancelPointEditByAlt(true);
       return;
     }
-
     applyPointMove(getSvgPoint(event));
     renderObjects();
     renderOverlay();
+    return;
+  }
+
+  if (pointerState.type === "move-external" || pointerState.type === "scale-external") {
+    applyExternalTransform(getScenePoint(event));
+    renderCanvasMeta({ preserveView: true });
+    renderExternalRefs();
+    renderSceneOverlay();
     return;
   }
 
@@ -2333,20 +3258,92 @@ function handleKeyState(event, pressed) {
       return;
     }
     state.modifiers.q = pressed;
-    if (!pressed && state.marquee) {
-      finalizeMarqueeSelection();
-      pointerState = null;
+    if (!pressed) {
+      if (state.marquee) {
+        finalizeMarqueeSelection();
+        pointerState = null;
+      }
+      if (state.externalMarquee) {
+        finalizeExternalMarqueeSelection();
+        pointerState = null;
+      }
     }
     renderOverlay();
+    renderSceneOverlay();
   }
 }
 
+function loadImageFromDataUrl(dataUrl) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = reject;
+    image.src = dataUrl;
+  });
+}
+
+function getNextExternalRefPlacement(index, width, height) {
+  const mapRect = getMapRectInScene();
+  return {
+    x: mapRect.x - width - 140 - index * 36,
+    y: mapRect.y + 40 + index * 36,
+    width,
+    height,
+  };
+}
+
+async function importExternalRefFiles(files) {
+  if (!files.length) {
+    return;
+  }
+
+  const importedIds = [];
+  for (let index = 0; index < files.length; index += 1) {
+    const file = files[index];
+    const dataUrl = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (event) => resolve(event.target.result);
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+
+    const image = await loadImageFromDataUrl(dataUrl);
+    const scale = Math.min(1, EXTERNAL_REF_MAX_SIZE / Math.max(image.naturalWidth || 1, image.naturalHeight || 1));
+    const width = Math.max(EXTERNAL_REF_MIN_SIZE, Math.round((image.naturalWidth || EXTERNAL_REF_MAX_SIZE) * scale));
+    const height = Math.max(EXTERNAL_REF_MIN_SIZE, Math.round((image.naturalHeight || EXTERNAL_REF_MAX_SIZE) * scale));
+    const placement = getNextExternalRefPlacement(index, width, height);
+
+    const ref = {
+      id: makeId("ext-ref", externalRefSeed++),
+      name: file.name.replace(/\.[^.]+$/, "") || `外图 ${state.externalRefs.length + 1}`,
+      dataUrl,
+      x: placement.x,
+      y: placement.y,
+      width: placement.width,
+      height: placement.height,
+      opacity: 0.78,
+      naturalWidth: image.naturalWidth || width,
+      naturalHeight: image.naturalHeight || height,
+      groupId: null,
+    };
+
+    state.externalRefs.push(ref);
+    importedIds.push(ref.id);
+  }
+
+  setSelectedExternalRefIds(importedIds);
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(`已导入 ${files.length} 张外部参考图`, true);
+}
 
 function attachEvents() {
   toolButtons.forEach((button) => {
-    button.addEventListener("click", () => {
-      setActiveTool(button.dataset.tool, true);
-    });
+    if (button.dataset.tool) {
+      button.addEventListener("click", () => {
+        setActiveTool(button.dataset.tool, true);
+      });
+    }
   });
 
   transformButtons.forEach((button) => {
@@ -2356,7 +3353,6 @@ function attachEvents() {
   });
 
   canvasScroll.addEventListener("mousedown", (event) => {
-
     if (event.button === 1) {
       event.preventDefault();
     }
@@ -2379,6 +3375,9 @@ function attachEvents() {
 
   editorSvg.addEventListener("dblclick", (event) => {
     if (state.activeTool === "edit") {
+      return;
+    }
+    if (!isScenePointInsideMap(getScenePoint(event))) {
       return;
     }
     event.preventDefault();
@@ -2409,7 +3408,13 @@ function attachEvents() {
 
     const lowerKey = event.key.toLowerCase();
 
-    if (state.activeTool === "edit" && lowerKey === "e" && (event.altKey || state.modifiers.alt)) {
+    if (state.activeTool === "edit" && lowerKey === "g" && (event.altKey || state.modifiers.alt) && state.selectedExternalRefIds.length) {
+      event.preventDefault();
+      toggleExternalGrouping();
+      return;
+    }
+
+    if (state.activeTool === "edit" && lowerKey === "e" && (event.altKey || state.modifiers.alt) && state.selectedObjectIds.length) {
       event.preventDefault();
       mergeSelectedObjects();
       return;
@@ -2422,7 +3427,15 @@ function attachEvents() {
       return;
     }
 
+    if (lowerKey === "f") {
+      event.preventDefault();
+      centerViewportOnMap();
+      setStatus("已回到绘制区域中心", true);
+      return;
+    }
+
     if (event.key === "Enter" && state.activeTool !== "edit") {
+
       finalizeDrawing();
       return;
     }
@@ -2432,18 +3445,25 @@ function attachEvents() {
         cancelDraft();
         return;
       }
-
       if (state.selectedPointKeys.length) {
         clearPointSelection();
         renderAll();
         setStatus("已取消点选择", true);
         return;
       }
+      if (state.selectedExternalRefIds.length) {
+        clearExternalSelection();
+        renderAll();
+        setStatus("已取消外部参考图选择", true);
+        return;
+      }
     }
 
     if (event.key === "Delete") {
       event.preventDefault();
-      if (state.selectedPointKeys.length) {
+      if (state.selectedExternalRefIds.length) {
+        deleteSelectedExternalRefs();
+      } else if (state.selectedPointKeys.length) {
         deleteSelectedPoints();
       } else {
         deleteSelectedObjects();
@@ -2460,33 +3480,44 @@ function attachEvents() {
   finishDrawBtn.addEventListener("click", finalizeDrawing);
   applySettingsBtn.addEventListener("click", applySettings);
 
-  importRefBtn.addEventListener("click", () => {
-    refImageInput.click();
+  importMapBackgroundBtn.addEventListener("click", () => {
+    mapBackgroundInput.click();
   });
-
-  refImageInput.addEventListener("change", (event) => {
+  mapBackgroundInput.addEventListener("change", (event) => {
     const file = event.target.files?.[0];
     if (!file) {
       return;
     }
-
     const reader = new FileReader();
     reader.onload = (loadEvent) => {
-      state.refImage.dataUrl = loadEvent.target.result;
-      renderRefImage();
-      renderPanels();
-      setStatus(`已导入参考图：${file.name}`, true);
+      state.mapBackground.dataUrl = loadEvent.target.result;
+      state.mapBackground.name = file.name;
+      pushHistory();
+      renderAll();
+      setStatus(`已导入绘制区域底图：${file.name}`, true);
     };
     reader.readAsDataURL(file);
-    // 重置 input 以便可以重复选择相同文件
-    refImageInput.value = "";
+    mapBackgroundInput.value = "";
+  });
+
+  importExternalRefBtn.addEventListener("click", () => {
+    externalRefInput.click();
+  });
+  externalRefInput.addEventListener("change", async (event) => {
+    const files = Array.from(event.target.files || []);
+    try {
+      await importExternalRefFiles(files);
+    } catch {
+      setStatus("导入外部参考图失败，请重试", true);
+    }
+    externalRefInput.value = "";
   });
 }
 
 function seedDemoObjects() {
   state.objects = [
     {
-      id: `obj-${objectSeed++}`,
+      id: makeId("obj", objectSeed++),
       name: "大陆 1",
       type: "land",
       layerId: "land",
@@ -2502,7 +3533,7 @@ function seedDemoObjects() {
       ],
     },
     {
-      id: `obj-${objectSeed++}`,
+      id: makeId("obj", objectSeed++),
       name: "山体 1",
       type: "mountain",
       layerId: "mountain",
@@ -2517,7 +3548,7 @@ function seedDemoObjects() {
       ],
     },
     {
-      id: `obj-${objectSeed++}`,
+      id: makeId("obj", objectSeed++),
       name: "湖泊 1",
       type: "lake",
       layerId: "water",
@@ -2532,7 +3563,7 @@ function seedDemoObjects() {
       ],
     },
     {
-      id: `obj-${objectSeed++}`,
+      id: makeId("obj", objectSeed++),
       name: "河流 1",
       type: "river",
       layerId: "water",
@@ -2547,7 +3578,7 @@ function seedDemoObjects() {
       ],
     },
     {
-      id: `obj-${objectSeed++}`,
+      id: makeId("obj", objectSeed++),
       name: "路线 1",
       type: "route",
       layerId: "route",
@@ -2561,17 +3592,16 @@ function seedDemoObjects() {
       ],
     },
   ];
-
   setSelectedIds([state.objects[0].id]);
 }
-
-// ==================== 元素库 (Art Library) ====================
 
 function getArtLibrary() {
   try {
     const raw = localStorage.getItem(ART_STORAGE_KEY);
     return raw ? JSON.parse(raw) : [];
-  } catch { return []; }
+  } catch {
+    return [];
+  }
 }
 
 function saveArtLibrary(lib) {
@@ -2587,9 +3617,8 @@ function renderArtLibPanel() {
     const thumb = document.createElement("div");
     thumb.className = "main-art-thumb";
     thumb.draggable = true;
-    thumb.title = `拖拽"${item.name || "元素"}"到画布\n当前工具类型决定元素所属图层`;
+    thumb.title = `拖拽“${item.name || "元素"}”到绘制区域`;
 
-    // 缩略图 SVG
     const bb = computeArtBBox(item.points);
     const pad = 6;
     const vbW = Math.max(bb.w + pad * 2, 16);
@@ -2634,10 +3663,9 @@ function renderArtLibPanel() {
     label.textContent = item.name || "元素";
     thumb.appendChild(label);
 
-    // 拖拽事件
-    thumb.addEventListener("dragstart", (e) => {
-      e.dataTransfer.setData("application/art-element", JSON.stringify(item));
-      e.dataTransfer.effectAllowed = "copy";
+    thumb.addEventListener("dragstart", (event) => {
+      event.dataTransfer.setData("application/art-element", JSON.stringify(item));
+      event.dataTransfer.effectAllowed = "copy";
     });
 
     mainArtLibGrid.appendChild(thumb);
@@ -2646,7 +3674,10 @@ function renderArtLibPanel() {
 
 function computeArtBBox(pts) {
   if (!pts.length) return { x: 0, y: 0, w: 0, h: 0 };
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   pts.forEach((p) => {
     minX = Math.min(minX, p.x);
     minY = Math.min(minY, p.y);
@@ -2657,62 +3688,40 @@ function computeArtBBox(pts) {
 }
 
 function placeArtElement(artItem, dropX, dropY) {
-  // 确定类型：当前工具如果是绘制工具则使用该类型，否则根据元素形状猜测
   let targetType = state.activeTool;
   if (targetType === "edit" || !TYPE_META[targetType] || TYPE_META[targetType].shape === "none") {
-    // 默认根据形状选择类型
-    if (artItem.shape === "polygon") {
-      targetType = "land";
-    } else {
-      targetType = "river";
-    }
+    targetType = artItem.shape === "polygon" ? "land" : "river";
   }
 
-  // 验证形状兼容性
   const targetShape = TYPE_META[targetType].shape;
   if (targetShape !== artItem.shape) {
-    // 形状不兼容，找一个匹配的类型
-    const compatible = Object.entries(TYPE_META).find(([key, meta]) =>
-      meta.shape === artItem.shape && key !== "edit"
-    );
-    if (compatible) {
-      targetType = compatible[0];
-    } else {
+    const compatible = Object.entries(TYPE_META).find(([key, meta]) => meta.shape === artItem.shape && key !== "edit");
+    if (!compatible) {
       setStatus("元素形状与当前工具不兼容", true);
       return;
     }
+    targetType = compatible[0];
   }
 
   const toolMeta = TYPE_META[targetType];
   const artBB = computeArtBBox(artItem.points);
-
-  // 以放置点为中心放置元素
   const centerOffsetX = dropX - (artBB.x + artBB.w / 2);
   const centerOffsetY = dropY - (artBB.y + artBB.h / 2);
-
-  const newPoints = artItem.points.map((p) => roundPoint(clampPoint({
-    x: p.x + centerOffsetX,
-    y: p.y + centerOffsetY,
-  })));
+  const newPoints = artItem.points.map((p) => roundPoint(clampPoint({ x: p.x + centerOffsetX, y: p.y + centerOffsetY })));
 
   const object = {
-    id: `obj-${objectSeed++}`,
+    id: makeId("obj", objectSeed++),
     name: `${toolMeta.name}（${artItem.name || "元素"}）`,
     type: targetType,
     layerId: toolMeta.layerId,
-    color: toolMeta.color,
+    color: state.layers[toolMeta.layerId]?.color || toolMeta.color,
     height: state.draftDefaults.height,
     points: newPoints,
   };
 
-  // 处理 subPaths
+
   if (artItem.subPaths && artItem.subPaths.length) {
-    object.subPaths = artItem.subPaths.map((sp) =>
-      sp.map((p) => roundPoint(clampPoint({
-        x: p.x + centerOffsetX,
-        y: p.y + centerOffsetY,
-      })))
-    );
+    object.subPaths = artItem.subPaths.map((sp) => sp.map((p) => roundPoint(clampPoint({ x: p.x + centerOffsetX, y: p.y + centerOffsetY }))));
   }
 
   state.layers[object.layerId].visible = true;
@@ -2722,11 +3731,10 @@ function placeArtElement(artItem, dropX, dropY) {
   clearPointSelection();
   pushHistory();
   renderAll();
-  setStatus(`已放置元素"${artItem.name || "元素"}"为${toolMeta.name}`, true);
+  setStatus(`已放置元素“${artItem.name || "元素"}”为${toolMeta.name}`, true);
 }
 
 function attachArtLibEvents() {
-  // 切换面板显示
   toggleArtPanelBtn.addEventListener("click", () => {
     const visible = artLibPanel.style.display !== "none";
     artLibPanel.style.display = visible ? "none" : "block";
@@ -2739,25 +3747,24 @@ function attachArtLibEvents() {
     toggleArtPanelBtn.classList.remove("active");
   });
 
-  // 导入元素库
   mainImportLibBtn.addEventListener("click", () => mainImportLibInput.click());
-  mainImportLibInput.addEventListener("change", (e) => {
-    const file = e.target.files?.[0];
+  mainImportLibInput.addEventListener("change", (event) => {
+    const file = event.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (ev) => {
+    reader.onload = (loadEvent) => {
       try {
-        const data = JSON.parse(ev.target.result);
+        const data = JSON.parse(loadEvent.target.result);
         if (data.elements && Array.isArray(data.elements)) {
           const lib = getArtLibrary();
-          const existingIds = new Set(lib.map((i) => i.id));
+          const existingIds = new Set(lib.map((item) => item.id));
           let added = 0;
-          data.elements.forEach((el) => {
-            if (existingIds.has(el.id)) {
-              el.id = `elem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          data.elements.forEach((element) => {
+            if (existingIds.has(element.id)) {
+              element.id = `elem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
             }
-            lib.push(el);
-            added++;
+            lib.push(element);
+            added += 1;
           });
           saveArtLibrary(lib);
           renderArtLibPanel();
@@ -2771,37 +3778,26 @@ function attachArtLibEvents() {
     mainImportLibInput.value = "";
   });
 
-  // 画布接受拖拽
-  canvasScroll.addEventListener("dragover", (e) => {
-    if (e.dataTransfer.types.includes("application/art-element")) {
-      e.preventDefault();
-      e.dataTransfer.dropEffect = "copy";
+  canvasScroll.addEventListener("dragover", (event) => {
+    if (event.dataTransfer.types.includes("application/art-element")) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "copy";
     }
   });
 
-  canvasScroll.addEventListener("drop", (e) => {
-    e.preventDefault();
-    const jsonStr = e.dataTransfer.getData("application/art-element");
+  canvasScroll.addEventListener("drop", (event) => {
+    event.preventDefault();
+    const jsonStr = event.dataTransfer.getData("application/art-element");
     if (!jsonStr) return;
-
     try {
       const artItem = JSON.parse(jsonStr);
-      // 计算放置点的 SVG 坐标
-      const rect = editorSvg.getBoundingClientRect();
-      const vb = editorSvg.viewBox.baseVal;
-      const scaleX = vb.width / rect.width;
-      const scaleY = vb.height / rect.height;
-      const dropX = (e.clientX - rect.left) * scaleX;
-      const dropY = (e.clientY - rect.top) * scaleY;
-
-      placeArtElement(artItem, dropX, dropY);
+      const dropPoint = clampPoint(sceneToMapPoint(getScenePoint(event)));
+      placeArtElement(artItem, dropPoint.x, dropPoint.y);
     } catch {
       setStatus("放置元素失败", true);
     }
   });
 }
-
-// ==================== Ramer-Douglas-Peucker 点优化 ====================
 
 function perpendicularDistance(point, lineStart, lineEnd) {
   const dx = lineEnd.x - lineStart.x;
@@ -2815,39 +3811,34 @@ function perpendicularDistance(point, lineStart, lineEnd) {
 
 function rdpSimplify(points, tolerance) {
   if (points.length <= 2) return points.slice();
-  
   let maxDist = 0;
   let maxIdx = 0;
   const first = points[0];
   const last = points[points.length - 1];
-  
-  for (let i = 1; i < points.length - 1; i++) {
+  for (let i = 1; i < points.length - 1; i += 1) {
     const d = perpendicularDistance(points[i], first, last);
     if (d > maxDist) {
       maxDist = d;
       maxIdx = i;
     }
   }
-  
   if (maxDist > tolerance) {
     const left = rdpSimplify(points.slice(0, maxIdx + 1), tolerance);
     const right = rdpSimplify(points.slice(maxIdx), tolerance);
     return left.slice(0, -1).concat(right);
   }
-  
   return [first, last];
 }
 
 function optimizeObjectPoints(object, tolerance) {
   if (object.subPaths && object.subPaths.length) {
-    object.subPaths = object.subPaths.map(sp => {
+    object.subPaths = object.subPaths.map((sp) => {
       if (sp.length <= 3) return sp;
       const simplified = rdpSimplify(sp, tolerance);
       return simplified.length >= 2 ? simplified : sp;
     });
     object.points = flattenSubPaths(object.subPaths);
-  } else {
-    if (object.points.length <= 3) return;
+  } else if (object.points.length > 3) {
     const simplified = rdpSimplify(object.points, tolerance);
     if (simplified.length >= 2) {
       object.points = simplified;
@@ -2857,32 +3848,21 @@ function optimizeObjectPoints(object, tolerance) {
 
 function previewOptimizedCount(object, tolerance) {
   if (object.subPaths && object.subPaths.length) {
-    return object.subPaths.reduce((sum, sp) => {
-      if (sp.length <= 3) return sum + sp.length;
-      return sum + rdpSimplify(sp, tolerance).length;
-    }, 0);
+    return object.subPaths.reduce((sum, sp) => sum + (sp.length <= 3 ? sp.length : rdpSimplify(sp, tolerance).length), 0);
   }
-  if (object.points.length <= 3) return object.points.length;
-  return rdpSimplify(object.points, tolerance).length;
+  return object.points.length <= 3 ? object.points.length : rdpSimplify(object.points, tolerance).length;
 }
-
-// ==================== 右键菜单 (Context Menu) ====================
 
 function showContextMenu(x, y, objectId, svgPoint) {
   contextMenuTarget = objectId;
   contextMenuPoint = svgPoint;
-  
   const obj = getObjectById(objectId);
   if (!obj) return;
-  
-  // 定位在鼠标位置
   contextMenu.style.display = "block";
   contextMenu.style.left = `${x}px`;
   contextMenu.style.top = `${y}px`;
-  
-  // 调整菜单项
   const items = contextMenu.querySelectorAll(".context-menu-item");
-  items.forEach(item => {
+  items.forEach((item) => {
     const action = item.dataset.action;
     if (action === "add-point") {
       item.style.display = "block";
@@ -2901,30 +3881,18 @@ function hideContextMenu() {
 function showOptimizePanel(objectId) {
   const obj = getObjectById(objectId);
   if (!obj) return;
-  
   hideContextMenu();
-  
-  // 定位在画布面板的中心
   const canvasRect = canvasScroll.getBoundingClientRect();
   optimizePanel.style.display = "block";
   optimizePanel.style.left = `${canvasRect.width / 2 - 130}px`;
   optimizePanel.style.top = `${100}px`;
-  
-  const currentCount = obj.points.length;
-  optimizeCurrentCount.textContent = currentCount;
+  optimizeCurrentCount.textContent = obj.points.length;
   optimizeTolerance.value = "3";
-  
-  const targetCount = previewOptimizedCount(obj, 3);
-  optimizeTargetCount.textContent = targetCount;
-  
-  // 存储目标对象 ID
+  optimizeTargetCount.textContent = previewOptimizedCount(obj, 3);
   optimizePanel.dataset.objectId = objectId;
-  
-  // 实时预览滑杆
   optimizeTolerance.oninput = () => {
     const tol = Number(optimizeTolerance.value);
-    const count = previewOptimizedCount(obj, tol);
-    optimizeTargetCount.textContent = count;
+    optimizeTargetCount.textContent = previewOptimizedCount(obj, tol);
   };
 }
 
@@ -2934,21 +3902,17 @@ function hideOptimizePanel() {
 }
 
 function attachContextMenuEvents() {
-  // 右键菜单项点击
-  contextMenu.addEventListener("click", (e) => {
-    const item = e.target.closest(".context-menu-item");
+  contextMenu.addEventListener("click", (event) => {
+    const item = event.target.closest(".context-menu-item");
     if (!item) return;
-    
     const action = item.dataset.action;
     const objId = contextMenuTarget;
     const point = contextMenuPoint;
-    
     hideContextMenu();
-    
     if (!objId) return;
     const obj = getObjectById(objId);
     if (!obj) return;
-    
+
     if (action === "optimize-points") {
       showOptimizePanel(objId);
     } else if (action === "add-point") {
@@ -2971,41 +3935,37 @@ function attachContextMenuEvents() {
       renderAll();
       setStatus(`已在 ${obj.name} 边缘新增 1 个点`, true);
     } else if (action === "delete-object") {
-      state.objects = state.objects.filter(o => o.id !== objId);
+      state.objects = state.objects.filter((target) => target.id !== objId);
       clearSelection();
       pushHistory();
       renderAll();
       setStatus(`已删除 ${obj.name}`, true);
     }
   });
-  
-  // 优化面板按钮
+
   optimizeApplyBtn.addEventListener("click", () => {
     const objId = optimizePanel.dataset.objectId;
     const obj = getObjectById(objId);
-    if (!obj) { hideOptimizePanel(); return; }
-    
+    if (!obj) {
+      hideOptimizePanel();
+      return;
+    }
     const tolerance = Number(optimizeTolerance.value);
     const before = obj.points.length;
     optimizeObjectPoints(obj, tolerance);
     const after = obj.points.length;
-    
     pushHistory();
     renderAll();
     hideOptimizePanel();
     setStatus(`已优化 ${obj.name} 的点数：${before} → ${after}`, true);
   });
-  
+
   optimizeCancelBtn.addEventListener("click", hideOptimizePanel);
   closeOptimizeBtn.addEventListener("click", hideOptimizePanel);
-  
-  // 点击其他地方关闭菜单
-  document.addEventListener("click", (e) => {
-    if (!contextMenu.contains(e.target)) {
+
+  document.addEventListener("click", (event) => {
+    if (!contextMenu.contains(event.target)) {
       hideContextMenu();
-    }
-    if (!optimizePanel.contains(e.target) && optimizePanel.style.display !== "none") {
-      // 如果点击的不是优化面板内部，不自动关闭
     }
   });
 }
@@ -3018,5 +3978,6 @@ function init() {
   attachContextMenuEvents();
   renderAll();
 }
+
 
 init();

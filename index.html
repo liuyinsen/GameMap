@@ -42,8 +42,10 @@
           </details>
 
           <div class="top-actions">
-            <input type="file" id="refImageInput" accept="image/*" style="display:none" />
-            <button id="importRefBtn" class="ghost-btn" title="导入格子内参考图">导入参考</button>
+            <input type="file" id="mapBackgroundInput" accept="image/*" style="display:none" />
+            <input type="file" id="externalRefInput" accept="image/*" multiple style="display:none" />
+            <button id="importMapBackgroundBtn" class="ghost-btn" title="导入绘制区域内部底图">导入绘制区域底图</button>
+            <button id="importExternalRefBtn" class="ghost-btn" title="导入绘制区域之外的参考图">导入外部参考图</button>
             <button id="finishDrawBtn" class="ghost-btn">完成当前绘制</button>
             <button id="undoBtn" class="secondary-btn">撤销</button>
             <button id="exportBtn" class="primary-btn">导出 JSON</button>
@@ -65,13 +67,12 @@
         </aside>
 
         <section class="canvas-panel card" style="position: relative;">
-          <!-- 元素库浮动面板 -->
           <div id="artLibPanel" class="art-lib-floating-panel" style="display:none;">
             <div class="art-lib-header">
               <h3 style="margin:0;font-size:15px;">元素库</h3>
               <button id="closeArtPanelBtn" class="ghost-btn" style="padding:4px 10px;font-size:12px;">收起</button>
             </div>
-            <div class="art-lib-hint" style="font-size:12px;color:var(--muted);margin:6px 0;">将元素拖拽到画布上，自动归类到当前选中的绘制工具类型</div>
+            <div class="art-lib-hint" style="font-size:12px;color:var(--muted);margin:6px 0;">将元素拖拽到绘制区域中，自动归类到当前选中的绘制工具类型</div>
             <div class="art-lib-actions" style="display:flex;gap:6px;margin-bottom:8px;">
               <input type="file" id="mainImportLibInput" accept=".json" style="display:none" />
               <button id="mainImportLibBtn" class="ghost-btn" style="padding:6px 10px;font-size:12px;flex:1;">导入元素库</button>
@@ -79,9 +80,10 @@
             <div id="mainArtLibGrid" class="main-art-lib-grid"></div>
             <div id="mainArtLibEmpty" class="art-lib-empty-hint">元素库为空。<br/>请先在<a href="art/editor.html">元素编辑器</a>中创建元素。</div>
           </div>
+
           <div class="canvas-header">
             <div>
-              <h2>地图画布</h2>
+              <h2>场景画布</h2>
               <p id="canvasMeta">1500 × 1500 · 格子大小 75</p>
             </div>
             <div class="canvas-head-actions">
@@ -96,11 +98,14 @@
                 <div class="hint-card">
                   <p>操作说明：</p>
                   <ul>
-                    <li>双击任意物体可立即进入<strong>编辑模式</strong>；绘制工具下单击连续落点，双击空白处、右键空白处或点击“完成当前绘制”即可结束。</li>
-                    <li>编辑模式下：<strong>Shift + 单击</strong> 可多选对象；按 <strong>Q</strong> 后拖拽可框选对象，若已有选中对象则会框选这些对象的点。</li>
-                    <li>编辑模式下右键物体边缘可<strong>加点</strong>；选中点会变红，按 <strong>Delete</strong> 可删除选中点或选中对象。</li>
-                    <li>按 <strong>W / E / R</strong> 可切换对象的移动、旋转、缩放；按住 <strong>Alt + 鼠标中键</strong> 才能移动画布，鼠标滚轮可缩放画布视图。</li>
-                    <li>按住 <strong>Alt</strong> 时绝对不会显示或编辑对象顶点；支持 <strong>Ctrl + Z</strong> 撤销和导出整张地图 JSON。</li>
+                    <li>绘制工具只在<strong>绘制区域</strong>内生效；双击任意物体可进入<strong>编辑模式</strong>，按住左键拖拽可连续绘制。</li>
+                    <li><strong>导入绘制区域底图</strong> 只作用于地图内部；<strong>导入外部参考图</strong> 会放到绘制区外部，画布边界会随内容四向扩展。</li>
+                    <li>编辑模式下：<strong>Shift + 单击</strong> 可多选；按 <strong>Q</strong> 拖拽可框选地图对象或外部参考图；按 <strong>Alt + G</strong> 可对外图打组 / 解组。</li>
+                    <li>地图对象继续使用 <strong>W / E / R</strong> 做移动、旋转、缩放；外部参考图支持<strong>拖动图片移动</strong>，并通过<strong>角点附近按下拖拽等比缩放</strong>。</li>
+
+
+                    <li>按住 <strong>Alt + 鼠标中键</strong> 才能平移画布；鼠标滚轮会以当前鼠标位置为中心，对地图区和外部参考图整体缩放。</li>
+                    <li>按住 <strong>Alt</strong> 时绝对不会显示或编辑对象顶点；支持 <strong>Ctrl + Z</strong> 撤销和导出整张场景 JSON。</li>
                   </ul>
                 </div>
               </details>
@@ -108,21 +113,26 @@
           </div>
 
           <div class="canvas-scroll" id="canvasScroll">
-            <svg id="editorSvg" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-label="地图编辑画布">
-              <g id="refImageLayer"></g>
-              <g id="gridLayer"></g>
-              <g id="objectLayer"></g>
-              <g id="overlayLayer"></g>
+            <svg id="editorSvg" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" aria-label="地图与外部参考图场景画布">
+              <g id="sceneRoot">
+                <g id="externalRefLayer"></g>
+                <g id="mapRoot">
+                  <g id="mapBackgroundLayer"></g>
+                  <g id="gridLayer"></g>
+                  <g id="objectLayer"></g>
+                  <g id="overlayLayer"></g>
+                </g>
+                <g id="sceneOverlayLayer"></g>
+              </g>
             </svg>
           </div>
 
-          <!-- 右键菜单 -->
           <div id="contextMenu" class="context-menu" style="display:none;">
             <div class="context-menu-item" data-action="optimize-points">优化点数量</div>
             <div class="context-menu-item" data-action="add-point">在边缘加点</div>
             <div class="context-menu-item context-menu-separator" data-action="delete-object">删除对象</div>
           </div>
-          <!-- 优化点数量弹窗 -->
+
           <div id="optimizePanel" class="optimize-panel" style="display:none;">
             <div class="optimize-header">
               <span>优化点数量</span>
