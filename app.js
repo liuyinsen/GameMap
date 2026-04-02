@@ -2,11 +2,22 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 const SCENE_PADDING = 420;
 const EXTERNAL_REF_MAX_SIZE = 680;
 const EXTERNAL_REF_MIN_SIZE = 36;
-
+const HEIGHT_SLIDER_MAX = 700;
+const DEFAULT_RIVER_WIDTH = 8;
+const MIN_RIVER_WIDTH = 1;
+const MAX_RIVER_WIDTH = 200;
+const MIN_CANVAS_ZOOM = 0.35;
+const MAX_CANVAS_ZOOM = 8;
+const MIN_TRANSFORM_SCALE = 0.15;
+const MAX_TRANSFORM_SCALE = 8;
+const MIN_EXTERNAL_RESIZE_SCALE = 0.08;
 
 
 
 const TYPE_META = {
+
+
+
   edit: { name: "编辑", shape: "none" },
   land: { name: "大陆", shape: "polygon", layerId: "land", color: "#8dd357" },
   mountain: { name: "山体", shape: "polygon", layerId: "mountain", color: "#8a6a4c" },
@@ -19,6 +30,21 @@ const TRANSFORM_META = {
   move: { name: "移动", hotkey: "W" },
   rotate: { name: "旋转", hotkey: "E" },
   scale: { name: "缩放", hotkey: "R" },
+  "height-scale": { name: "高度调整", hotkey: "T" },
+};
+
+
+const TOOL_HOTKEY_MAP = {
+  Digit1: "land",
+  Numpad1: "land",
+  Digit2: "mountain",
+  Numpad2: "mountain",
+  Digit3: "river",
+  Numpad3: "river",
+  Digit4: "lake",
+  Numpad4: "lake",
+  Digit5: "route",
+  Numpad5: "route",
 };
 
 const LAYERS = [
@@ -53,14 +79,25 @@ const propertyPanel = document.getElementById("propertyPanel");
 const layerPanel = document.getElementById("layerPanel");
 const undoBtn = document.getElementById("undoBtn");
 const exportBtn = document.getElementById("exportBtn");
+const saveProjectBtn = document.getElementById("saveProjectBtn");
+const openProjectBtn = document.getElementById("openProjectBtn");
+const exportSceneMenuBtn = document.getElementById("exportSceneMenuBtn");
+const projectFileInput = document.getElementById("projectFileInput");
+const fileMenuToggle = document.getElementById("fileMenuToggle");
 const importMapBackgroundBtn = document.getElementById("importMapBackgroundBtn");
 const mapBackgroundInput = document.getElementById("mapBackgroundInput");
+
 const importExternalRefBtn = document.getElementById("importExternalRefBtn");
 const externalRefInput = document.getElementById("externalRefInput");
 const finishDrawBtn = document.getElementById("finishDrawBtn");
 const applySettingsBtn = document.getElementById("applySettingsBtn");
+const viewMode2dBtn = document.getElementById("viewMode2dBtn");
+const viewMode3dBtn = document.getElementById("viewMode3dBtn");
+const threeViewportEl = document.getElementById("threeViewport");
+const transformBarEl = document.getElementById("transformBar");
 const toolButtons = Array.from(document.querySelectorAll(".tool-btn"));
 const transformButtons = Array.from(document.querySelectorAll(".transform-btn"));
+
 
 const contextMenu = document.getElementById("contextMenu");
 const optimizePanel = document.getElementById("optimizePanel");
@@ -79,6 +116,9 @@ const mainArtLibEmpty = document.getElementById("mainArtLibEmpty");
 const mainImportLibBtn = document.getElementById("mainImportLibBtn");
 const mainImportLibInput = document.getElementById("mainImportLibInput");
 const ART_STORAGE_KEY = "art-library-elements";
+const LEVEL_EDITOR_SYNC_EVENT = "level-editor:scene-updated";
+const PROJECT_FILE_KIND = "editor-project";
+
 
 let contextMenuTarget = null;
 let contextMenuPoint = null;
@@ -87,6 +127,11 @@ let externalRefSeed = 1;
 let externalGroupSeed = 1;
 let pointerState = null;
 let suppressNextCanvasClick = false;
+const propertyPanelFoldState = {
+  summary: false,
+  tips: false,
+};
+
 
 const state = {
   config: {
@@ -127,7 +172,8 @@ const state = {
   },
 
 
-  layers: Object.fromEntries(LAYERS.map((layer, index) => [layer.id, { ...layer, visible: true, order: index, color: layer.color }])),
+  layers: Object.fromEntries(LAYERS.map((layer, index) => [layer.id, { ...layer, visible: true, locked: false, order: index, color: layer.color }])),
+
 
   mapBackground: {
     dataUrl: null,
@@ -154,9 +200,19 @@ function clamp(value, min, max) {
   return Math.min(Math.max(value, min), max);
 }
 
+function normalizePositiveScale(value, fallback = 1) {
+  const numeric = Math.abs(Number(value));
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : fallback;
+}
+
+function clampTransformScale(value, min = MIN_TRANSFORM_SCALE, max = MAX_TRANSFORM_SCALE) {
+  return clamp(normalizePositiveScale(value, min), min, max);
+}
+
 function deepClone(data) {
   return JSON.parse(JSON.stringify(data));
 }
+
 
 function roundPoint(point) {
   return {
@@ -216,6 +272,119 @@ function getCanvasPixelSize(config = state.config) {
     height: Math.round(metrics.mapHeight * metrics.pixelsPerUnit),
   };
 }
+
+function build3DPreviewSnapshot() {
+  const metrics = getGridMetrics(state.config);
+  return {
+    config: {
+      mapWidth: metrics.mapWidth,
+      mapHeight: metrics.mapHeight,
+      gridSize: metrics.gridSize,
+      pixelsPerUnit: metrics.pixelsPerUnit,
+    },
+    layers: deepClone(state.layers),
+    objects: deepClone(state.objects),
+    selectedObjectIds: [...state.selectedObjectIds],
+    transformMode: state.transformMode,
+  };
+}
+
+function notify3DPreview() {
+  try {
+    const snapshot = build3DPreviewSnapshot();
+    window.dispatchEvent(new CustomEvent(LEVEL_EDITOR_SYNC_EVENT, { detail: snapshot }));
+  } catch (error) {
+    console.warn("3D 预览同步失败：", error);
+  }
+}
+
+function selectObjectsFrom3D(ids) {
+  state.activeTool = "edit";
+  state.draft.points = [];
+  state.draft.cursor = null;
+  clearExternalSelection();
+  setSelectedIds(Array.isArray(ids) ? ids : []);
+  clearPointSelection();
+  renderAll({ preserveView: true });
+}
+
+function apply3DObjectPatches(patches, { refreshUi = false } = {}) {
+  let updatedCount = 0;
+
+  (Array.isArray(patches) ? patches : []).forEach((patch) => {
+    if (!patch?.id) {
+      return;
+    }
+    const object = getObjectById(patch.id);
+    if (!object) {
+      return;
+    }
+
+    let changed = false;
+
+    if (Array.isArray(patch.points) && patch.points.length) {
+      const minPoints = TYPE_META[object.type].shape === "polygon" ? 3 : 2;
+      if (patch.points.length >= minPoints) {
+        object.points = patch.points.map((point) => roundPoint(clampPoint({
+          x: Number(point?.x) || 0,
+          y: Number(point?.y) || 0,
+        })));
+        syncSubPathsFromPoints(object);
+        changed = true;
+      }
+    }
+
+    if (patch.height !== undefined) {
+      object.height = Math.max(0, Number(patch.height) || 0);
+      changed = true;
+    }
+
+    if (changed) {
+      updatedCount += 1;
+    }
+  });
+
+  if (refreshUi && updatedCount) {
+    renderPanels();
+    updateToolButtons();
+  }
+
+  return updatedCount;
+}
+
+function commit3DChanges(statusMessage) {
+  pushHistory();
+  renderAll({ preserveView: true });
+  if (statusMessage) {
+    setStatus(statusMessage, true);
+  }
+}
+
+function setTransformModeFrom3D(mode, { announce = false } = {}) {
+  if (!TRANSFORM_META[mode]) {
+    return;
+  }
+  state.activeTool = "edit";
+  state.transformMode = mode;
+  renderPanels();
+  updateToolButtons();
+  if (announce) {
+    setStatus(`编辑模式已切换为：${TRANSFORM_META[mode].name}`, true);
+  }
+}
+
+window.levelEditorBridge = {
+  eventName: LEVEL_EDITOR_SYNC_EVENT,
+  getSnapshot: build3DPreviewSnapshot,
+  selectObjects: selectObjectsFrom3D,
+  applyObjectPatches: apply3DObjectPatches,
+  commitChanges: commit3DChanges,
+  setTransformMode: setTransformModeFrom3D,
+  duplicateSelection: duplicateSelectedObjects,
+};
+
+
+
 
 function getOrderedLayers() {
   return LAYERS.map((layer) => state.layers[layer.id])
@@ -390,10 +559,86 @@ function isScenePointInsideMap(scenePoint) {
   return scenePoint.x >= mapRect.x && scenePoint.x <= mapRect.x + mapRect.width && scenePoint.y >= mapRect.y && scenePoint.y <= mapRect.y + mapRect.height;
 }
 
-function makeObjectName(type) {
-  const index = state.objects.filter((item) => item.type === type).length + 1;
-  return `${TYPE_META[type].name} ${index}`;
+function formatObjectName(type, index) {
+  return `${type}_${String(index).padStart(2, "0")}`;
 }
+
+function makeObjectName(type, collection = state.objects) {
+  const normalizedType = TYPE_META[type] ? type : "land";
+  const index = (Array.isArray(collection) ? collection : []).filter((item) => item?.type === normalizedType).length + 1;
+  return formatObjectName(normalizedType, index);
+}
+
+function isLayerLocked(layerId) {
+  return !!state.layers[layerId]?.locked;
+}
+
+function getLockedObjectNames(objects) {
+  return (Array.isArray(objects) ? objects : []).filter((object) => object && isLayerLocked(object.layerId)).map((object) => object.name);
+}
+
+function renameObjectFromLayerPanel(objectId) {
+  const object = getObjectById(objectId);
+  if (!object) {
+    return;
+  }
+  if (isLayerLocked(object.layerId)) {
+    setStatus(`${getLayerName(object.layerId)} 已锁定，不能重命名 ${object.name}`, true);
+    return;
+  }
+
+  const nextName = window.prompt("请输入对象名称", object.name);
+  if (nextName === null) {
+    return;
+  }
+
+  const trimmedName = nextName.trim();
+  if (!trimmedName) {
+    setStatus("对象名称不能为空", true);
+    return;
+  }
+  if (trimmedName === object.name) {
+    return;
+  }
+
+  object.name = trimmedName;
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(`已重命名为：${object.name}`, true);
+}
+
+function toggleLayerLock(layerId) {
+  const layerState = state.layers[layerId];
+  if (!layerState) {
+    return;
+  }
+
+  layerState.locked = !layerState.locked;
+
+  if (layerState.locked) {
+    const lockedObjectIds = new Set(state.objects.filter((object) => object.layerId === layerId).map((object) => object.id));
+    if (TYPE_META[state.activeTool]?.layerId === layerId) {
+      state.activeTool = "edit";
+      state.draft.points = [];
+      state.draft.cursor = null;
+    }
+    if (state.selectedObjectIds.some((id) => lockedObjectIds.has(id))) {
+      setSelectedIds(state.selectedObjectIds.filter((id) => !lockedObjectIds.has(id)));
+    }
+    if (state.selectedPointKeys.length) {
+      setSelectedPointKeys(state.selectedPointKeys.filter((key) => !lockedObjectIds.has(parsePointKey(key)?.objectId)));
+    }
+    if (pointerState && ["move-objects", "rotate-objects", "scale-objects", "height-scale-objects", "move-points", "continuous-draw"].includes(pointerState.type)) {
+      pointerState = null;
+    }
+
+  }
+
+  pushHistory();
+  renderAll({ preserveView: true });
+  setStatus(layerState.locked ? `${layerState.name} 已锁定` : `${layerState.name} 已解锁`, true);
+}
+
 
 function makePointKey(objectId, pointIndex) {
   return `${objectId}:${pointIndex}`;
@@ -589,11 +834,20 @@ function restoreSnapshot(snapshot) {
   state.scene.padding = normalizeScenePadding(state.scene.padding);
 
   state.layers = deepClone(snapshot.layers);
-  state.objects = deepClone(snapshot.objects);
+  state.objects = deepClone(snapshot.objects).map((object) => ({
+    ...object,
+    height: clampHeightValue(object.height),
+    width: object.type === "river" ? getRiverWidthValue(object) : object.width,
+  }));
+
   state.externalRefs = deepClone(snapshot.externalRefs || []);
   state.externalRefGroups = deepClone(snapshot.externalRefGroups || []);
   state.mapBackground = deepClone(snapshot.mapBackground || { dataUrl: null, opacity: 0.3, name: "绘制区域底图" });
-  state.draftDefaults = deepClone(snapshot.draftDefaults || { height: 120 });
+  state.draftDefaults = {
+    ...deepClone(snapshot.draftDefaults || { height: 120 }),
+    height: clampHeightValue(snapshot.draftDefaults?.height ?? 120),
+  };
+
   setSelectedIds(snapshot.selectedObjectIds || []);
   setSelectedPointKeys(snapshot.selectedPointKeys || []);
   setSelectedExternalRefIds(snapshot.selectedExternalRefIds || []);
@@ -609,6 +863,281 @@ function restoreSnapshot(snapshot) {
   renderAll();
 }
 
+function closeFileMenu() {
+  fileMenuToggle?.removeAttribute("open");
+}
+
+function switchViewMode(mode, { focusTarget = true } = {}) {
+  if (!viewMode2dBtn || !viewMode3dBtn || !threeViewportEl) {
+    return;
+  }
+
+  const nextMode = mode === "3d" ? "3d" : "2d";
+  const activeElement = document.activeElement;
+  if (activeElement instanceof HTMLElement) {
+    activeElement.blur();
+  }
+
+  if (nextMode === "3d") {
+    canvasScroll.style.display = "none";
+    threeViewportEl.style.display = "flex";
+    viewMode2dBtn.classList.remove("active");
+    viewMode3dBtn.classList.add("active");
+    if (transformBarEl) {
+      transformBarEl.style.display = "none";
+    }
+    window.dispatchEvent(new CustomEvent("view-mode-changed", { detail: "3d" }));
+    notify3DPreview();
+    if (focusTarget) {
+      threeViewportEl.focus();
+    }
+    return;
+  }
+
+  canvasScroll.style.display = "";
+  threeViewportEl.style.display = "none";
+  viewMode2dBtn.classList.add("active");
+  viewMode3dBtn.classList.remove("active");
+  if (transformBarEl) {
+    transformBarEl.style.display = "";
+  }
+  window.dispatchEvent(new CustomEvent("view-mode-changed", { detail: "2d" }));
+}
+
+function toggleViewModeByTab() {
+  const is3DActive = !!viewMode3dBtn?.classList.contains("active");
+  switchViewMode(is3DActive ? "2d" : "3d");
+}
+
+function getFileTimestamp() {
+  return new Date().toISOString().replace(/[:.]/g, "-");
+}
+
+
+function triggerJsonDownload(payload, filename) {
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function getDefaultLayerStateMap() {
+  return Object.fromEntries(LAYERS.map((layer, index) => [layer.id, {
+    ...layer,
+    visible: true,
+    order: index,
+    color: layer.color,
+  }]));
+}
+
+function getNextSeedFromItems(items, prefix) {
+  return (Array.isArray(items) ? items : []).reduce((nextSeed, item) => {
+    const id = String(item?.id || "");
+    const marker = `${prefix}-`;
+    if (!id.startsWith(marker)) {
+      return nextSeed;
+    }
+    const numericPart = Number(id.slice(marker.length));
+    if (!Number.isFinite(numericPart)) {
+      return nextSeed;
+    }
+    return Math.max(nextSeed, numericPart + 1);
+  }, 1);
+}
+
+function normalizeProjectSnapshot(source) {
+  if (!source || typeof source !== "object") {
+    throw new Error("invalid-project");
+  }
+
+  const metrics = getGridMetrics({
+    ...state.config,
+    ...(source.config || {}),
+  });
+
+  const incomingLayers = Array.isArray(source.layers)
+    ? Object.fromEntries(source.layers.map((layer, index) => [layer.id, {
+      ...layer,
+      order: Number.isFinite(Number(layer?.order)) ? Number(layer.order) : index,
+    }]))
+    : (source.layers && typeof source.layers === "object" ? source.layers : {});
+
+  const layers = Object.fromEntries(LAYERS.map((layer, index) => {
+    const incoming = incomingLayers[layer.id] || {};
+    return [layer.id, {
+      ...layer,
+      ...(incoming && typeof incoming === "object" ? incoming : {}),
+      id: layer.id,
+      name: incoming.name || layer.name,
+      visible: incoming.visible !== undefined ? !!incoming.visible : true,
+      order: Number.isFinite(Number(incoming.order)) ? Number(incoming.order) : index,
+      color: incoming.color || layer.color,
+    }];
+  }));
+
+  const objectNameCounters = {};
+  const objects = (Array.isArray(source.objects) ? source.objects : []).map((object, index) => {
+    const normalizedType = TYPE_META[object?.type] ? object.type : "land";
+    objectNameCounters[normalizedType] = (objectNameCounters[normalizedType] || 0) + 1;
+    return {
+      ...deepClone(object || {}),
+      id: object?.id || makeId("obj", index + 1),
+      name: object?.name || formatObjectName(normalizedType, objectNameCounters[normalizedType]),
+      type: normalizedType,
+      layerId: LAYERS.some((layer) => layer.id === object?.layerId) ? object.layerId : TYPE_META[normalizedType].layerId,
+      color: object?.color || TYPE_META[normalizedType].color,
+      height: clampHeightValue(object?.height),
+      width: normalizedType === "river" ? getRiverWidthValue(object) : object?.width,
+      points: Array.isArray(object?.points)
+
+
+        ? object.points.map((point) => roundPoint(clampPoint({
+          x: Number(point?.x) || 0,
+          y: Number(point?.y) || 0,
+        })))
+        : [],
+    };
+  }).filter((object) => object.points.length >= 2);
+
+  const externalRefs = (Array.isArray(source.externalRefs) ? source.externalRefs : []).map((ref, index) => ({
+    ...deepClone(ref || {}),
+    id: ref?.id || makeId("ext-ref", index + 1),
+    name: ref?.name || `外图 ${index + 1}`,
+    x: Number(ref?.x) || 0,
+    y: Number(ref?.y) || 0,
+    width: Math.max(EXTERNAL_REF_MIN_SIZE, Number(ref?.width) || EXTERNAL_REF_MIN_SIZE),
+    height: Math.max(EXTERNAL_REF_MIN_SIZE, Number(ref?.height) || EXTERNAL_REF_MIN_SIZE),
+    opacity: clamp(Number(ref?.opacity) || 1, 0.05, 1),
+    rotation: Number(ref?.rotation) || 0,
+    groupId: ref?.groupId || null,
+  }));
+
+  const externalRefGroups = (Array.isArray(source.externalRefGroups) ? source.externalRefGroups : []).map((group, index) => ({
+    ...deepClone(group || {}),
+    id: group?.id || makeId("ext-group", index + 1),
+    name: group?.name || `外图组 ${index + 1}`,
+  }));
+
+  const validObjectIds = new Set(objects.map((object) => object.id));
+  const validExternalRefIds = new Set(externalRefs.map((ref) => ref.id));
+  const defaultLayerState = getDefaultLayerStateMap();
+
+  return {
+    config: {
+      ...state.config,
+      ...(source.config || {}),
+      mapWidth: metrics.mapWidth,
+      mapHeight: metrics.mapHeight,
+      gridSize: metrics.gridSize,
+      pixelsPerUnit: Math.max(0.01, Number(source.config?.pixelsPerUnit) || state.config.pixelsPerUnit),
+      gridLineWidth: clamp(Number(source.config?.gridLineWidth) || state.config.gridLineWidth, 0.5, 8),
+    },
+    activeTool: TYPE_META[source.activeTool] ? source.activeTool : "edit",
+    transformMode: TRANSFORM_META[source.transformMode] ? source.transformMode : "move",
+    view: source.view && typeof source.view === "object"
+      ? {
+        zoom: clamp(Number(source.view.zoom) || 1, MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM),
+        initialized: !!source.view.initialized,
+      }
+
+      : { zoom: 1, initialized: false },
+    scene: source.scene && typeof source.scene === "object"
+      ? deepClone(source.scene)
+      : { padding: SCENE_PADDING, mapOrigin: { x: 0, y: 0 }, offset: { x: 0, y: 0 }, bounds: { minX: 0, minY: 0, maxX: 0, maxY: 0 } },
+    layers: {
+      ...defaultLayerState,
+      ...layers,
+    },
+    objects,
+    externalRefs,
+    externalRefGroups,
+    mapBackground: {
+      dataUrl: null,
+      opacity: 0.3,
+      name: "绘制区域底图",
+      ...(source.mapBackground && typeof source.mapBackground === "object" ? deepClone(source.mapBackground) : {}),
+    },
+    draftDefaults: {
+      height: clampHeightValue(source.draftDefaults?.height ?? 120),
+    },
+    selectedObjectIds: (Array.isArray(source.selectedObjectIds) ? source.selectedObjectIds : []).filter((id) => validObjectIds.has(id)),
+    selectedPointKeys: Array.isArray(source.selectedPointKeys) ? source.selectedPointKeys : [],
+    selectedExternalRefIds: (Array.isArray(source.selectedExternalRefIds) ? source.selectedExternalRefIds : []).filter((id) => validExternalRefIds.has(id)),
+    objectSeed: Math.max(Number(source.objectSeed) || 1, getNextSeedFromItems(objects, "obj")),
+    externalRefSeed: Math.max(Number(source.externalRefSeed) || 1, getNextSeedFromItems(externalRefs, "ext-ref")),
+    externalGroupSeed: Math.max(Number(source.externalGroupSeed) || 1, getNextSeedFromItems(externalRefGroups, "ext-group")),
+  };
+}
+
+function parseProjectFileData(data) {
+  if (!data || typeof data !== "object") {
+    throw new Error("invalid-project-file");
+  }
+
+  if (data.kind === PROJECT_FILE_KIND && data.snapshot) {
+    return normalizeProjectSnapshot(data.snapshot);
+  }
+
+  if (data.snapshot && typeof data.snapshot === "object") {
+    return normalizeProjectSnapshot(data.snapshot);
+  }
+
+  if (data.config && Array.isArray(data.objects)) {
+    return normalizeProjectSnapshot({
+      config: data.config,
+      activeTool: data.editor?.activeTool ?? data.activeTool,
+      transformMode: data.editor?.transformMode ?? data.transformMode,
+      view: data.view,
+      scene: data.scene,
+      layers: data.layers,
+      objects: data.objects,
+      externalRefs: data.externalRefs,
+      externalRefGroups: data.externalRefGroups,
+      mapBackground: data.mapBackground,
+      draftDefaults: data.draftDefaults,
+      selectedObjectIds: data.selectedObjectIds,
+      selectedPointKeys: data.selectedPointKeys,
+      selectedExternalRefIds: data.selectedExternalRefIds,
+      objectSeed: data.objectSeed,
+      externalRefSeed: data.externalRefSeed,
+      externalGroupSeed: data.externalGroupSeed,
+    });
+  }
+
+  throw new Error("invalid-project-file");
+}
+
+function saveProjectFile() {
+  const payload = {
+    app: "game-level-topview-editor",
+    kind: PROJECT_FILE_KIND,
+    version: "1.0.0",
+    savedAt: new Date().toISOString(),
+    snapshot: snapshotState(),
+  };
+  triggerJsonDownload(payload, `地图工程-${getFileTimestamp()}.json`);
+  closeFileMenu();
+  setStatus("工程文件已保存", true);
+}
+
+async function openProjectFile(file) {
+  if (!file) {
+    return;
+  }
+
+  const text = await file.text();
+  const data = JSON.parse(text);
+  const snapshot = parseProjectFileData(data);
+  restoreSnapshot(snapshot);
+  state.history = [snapshotState()];
+  undoBtn.disabled = true;
+  closeFileMenu();
+  setStatus(`已打开工程：${file.name}`, true);
+}
+
 function syncInputsFromState() {
   const metrics = getGridMetrics(state.config);
   inputs.mapWidth.value = metrics.mapWidth;
@@ -616,6 +1145,7 @@ function syncInputsFromState() {
   inputs.gridSize.value = metrics.gridSize;
   inputs.gridLineWidth.value = state.config.gridLineWidth;
 }
+
 
 function getLayerName(layerId) {
   return state.layers[layerId]?.name || layerId;
@@ -676,16 +1206,56 @@ function setStatus(message, temporary = false) {
   }
 }
 
+function isObjectTransformInteraction(type = pointerState?.type) {
+  return ["move-objects", "rotate-objects", "scale-objects", "height-scale-objects"].includes(type);
+}
+
+function getInteractionCursor() {
+  if (!pointerState) {
+    return "";
+  }
+  switch (pointerState.type) {
+    case "move-objects":
+    case "rotate-objects":
+    case "move-points":
+    case "move-external":
+      return "grabbing";
+    case "scale-objects":
+    case "scale-external":
+      return "nwse-resize";
+    case "height-scale-objects":
+      return "ns-resize";
+    default:
+      return "";
+  }
+}
+
+function syncInteractionUiState() {
+  objectLayer.style.pointerEvents = isObjectTransformInteraction() ? "none" : "auto";
+  editorSvg.style.cursor = getInteractionCursor();
+}
+
 function getShapeStyle(object) {
+
   const heightValue = Math.max(Number(object.height) || 0, 0);
   const emphasis = clamp(heightValue / 240, 0, 0.9);
+  const heightLighten = emphasis * 28;
   const dark42 = shiftColor(object.color, -42).css;
   const dark44 = shiftColor(object.color, -44).css;
   const dark70 = shiftColor(object.color, -70).css;
-  const mountainShade = shiftColor(object.color, -45 - emphasis * 24);
+  const landShade = shiftColor(object.color, heightLighten * 0.35);
+  const mountainShade = shiftColor(object.color, -45 + heightLighten);
+  const lakeShade = shiftColor(object.color, heightLighten * 0.45);
+  const riverShade = shiftColor(object.color, heightLighten * 0.3).css;
+  const routeShade = shiftColor(object.color, heightLighten * 0.55).css;
 
   if (object.type === "land") {
-    return { fill: rgba(object.color, 0.9), stroke: dark42, strokeWidth: 2 + emphasis, dasharray: "" };
+    return {
+      fill: `rgba(${landShade.r}, ${landShade.g}, ${landShade.b}, 0.9)`,
+      stroke: dark42,
+      strokeWidth: 2 + emphasis,
+      dasharray: "",
+    };
   }
   if (object.type === "mountain") {
     return {
@@ -696,13 +1266,21 @@ function getShapeStyle(object) {
     };
   }
   if (object.type === "lake") {
-    return { fill: rgba(object.color, 0.72), stroke: dark44, strokeWidth: 2 + emphasis * 0.8, dasharray: "" };
+    return {
+      fill: `rgba(${lakeShade.r}, ${lakeShade.g}, ${lakeShade.b}, 0.72)`,
+      stroke: dark44,
+      strokeWidth: 2 + emphasis * 0.8,
+      dasharray: "",
+    };
   }
   if (object.type === "river") {
-    return { fill: "none", stroke: object.color, strokeWidth: 3 + heightValue / 120, dasharray: "" };
+    const riverWidthPx = Math.max(getRiverWidthValue(object) * state.config.pixelsPerUnit, 2.4);
+    return { fill: "none", stroke: riverShade, strokeWidth: riverWidthPx, dasharray: "" };
   }
-  return { fill: "none", stroke: object.color, strokeWidth: 2.6 + heightValue / 160, dasharray: "10 8" };
+
+  return { fill: "none", stroke: routeShade, strokeWidth: 2.6 + heightValue / 160, dasharray: "10 8" };
 }
+
 
 function normalizeScenePadding(padding = state.scene.padding) {
   if (typeof padding === "number") {
@@ -1066,12 +1644,21 @@ function renderDraftOverlay() {
   const toolMeta = TYPE_META[state.activeTool];
   const previewPoints = state.draft.cursor ? [...state.draft.points, state.draft.cursor] : state.draft.points;
   const isPolygon = toolMeta.shape === "polygon";
+  const zoom = Math.max(state.view.zoom, MIN_CANVAS_ZOOM);
+  const draftStrokeWidth = 2.2 / zoom;
+  const draftDashX = 8 / zoom;
+  const draftDashY = 6 / zoom;
+  const draftPointRadius = 4 / zoom;
+  const draftPointStroke = 1.8 / zoom;
+  const draftLabelOffsetX = 8 / zoom;
+  const draftLabelOffsetY = 8 / zoom;
+  const draftLabelFontSize = 11 / zoom;
   overlayLayer.appendChild(createSvgElement(isPolygon && previewPoints.length > 2 ? "polygon" : "polyline", {
     points: pointsToAttribute(previewPoints),
     fill: isPolygon && previewPoints.length > 2 ? rgba(toolMeta.color, 0.22) : "none",
     stroke: toolMeta.color,
-    "stroke-width": 2.2,
-    "stroke-dasharray": "8 6",
+    "stroke-width": draftStrokeWidth,
+    "stroke-dasharray": `${draftDashX} ${draftDashY}`,
     "stroke-linejoin": "round",
     "stroke-linecap": "round",
     opacity: 0.95,
@@ -1081,23 +1668,24 @@ function renderDraftOverlay() {
     overlayLayer.appendChild(createSvgElement("circle", {
       cx: point.x,
       cy: point.y,
-      r: 4.8,
+      r: draftPointRadius,
       fill: "white",
       stroke: toolMeta.color,
-      "stroke-width": 2,
+      "stroke-width": draftPointStroke,
     }));
 
     const label = createSvgElement("text", {
-      x: point.x + 8,
-      y: point.y - 8,
+      x: point.x + draftLabelOffsetX,
+      y: point.y - draftLabelOffsetY,
       fill: shiftColor(toolMeta.color, -38).css,
-      "font-size": 11,
+      "font-size": draftLabelFontSize,
       "font-weight": 700,
     });
     label.textContent = index + 1;
     overlayLayer.appendChild(label);
   });
 }
+
 
 function renderSelectionFrame(selectedObjects) {
   if (!selectedObjects.length) {
@@ -1161,9 +1749,10 @@ function renderPointHandles(selectedObjects) {
   if (state.activeTool !== "edit" || state.modifiers.alt || !selectedObjects.length || state.selectedExternalRefIds.length) {
     return;
   }
-  if (pointerState && ["move-objects", "rotate-objects", "scale-objects"].includes(pointerState.type)) {
+  if (pointerState && ["move-objects", "rotate-objects", "scale-objects", "height-scale-objects"].includes(pointerState.type)) {
     return;
   }
+
 
   const zoom = Math.max(state.view.zoom, 0.35);
 
@@ -1346,7 +1935,7 @@ function renderOverlay() {
   overlayLayer.innerHTML = "";
   renderDraftOverlay();
   if (state.activeTool === "edit" && !state.selectedExternalRefIds.length) {
-    const selectedObjects = getSelectedObjects().filter((object) => state.layers[object.layerId]?.visible);
+    const selectedObjects = getSelectedObjects().filter((object) => state.layers[object.layerId]?.visible && !isLayerLocked(object.layerId));
     renderSelectionFrame(selectedObjects);
     renderPointHandles(selectedObjects);
   }
@@ -1355,6 +1944,11 @@ function renderOverlay() {
 
 function applySelectionFromClick(id, additive) {
   if (!id) {
+    return;
+  }
+  const object = getObjectById(id);
+  if (object && isLayerLocked(object.layerId)) {
+    setStatus(`${getLayerName(object.layerId)} 已锁定，不能选中 ${object.name}`, true);
     return;
   }
   clearExternalSelection();
@@ -1368,6 +1962,7 @@ function applySelectionFromClick(id, additive) {
     setSelectedIds([id]);
   }
 }
+
 
 function renderObjects() {
   objectLayer.innerHTML = "";
@@ -1423,7 +2018,9 @@ function renderObjects() {
         if (selected) {
           element.style.filter = "drop-shadow(0 0 8px rgba(37,99,235,0.32))";
         }
-        element.style.cursor = state.activeTool === "edit" ? (state.modifiers.q ? "crosshair" : "pointer") : "crosshair";
+        element.style.cursor = state.activeTool === "edit"
+          ? (isLayerLocked(object.layerId) ? "not-allowed" : (state.modifiers.q ? "crosshair" : "pointer"))
+          : "crosshair";
 
         element.addEventListener("click", (event) => {
           event.stopPropagation();
@@ -1433,11 +2030,16 @@ function renderObjects() {
           if (event.button !== 0 || state.modifiers.q) {
             return;
           }
-          event.stopPropagation();
           if (state.activeTool !== "edit") {
             return;
           }
+          event.stopPropagation();
+          if (isLayerLocked(object.layerId)) {
+            setStatus(`${getLayerName(object.layerId)} 已锁定，不能编辑 ${object.name}`, true);
+            return;
+          }
           const additive = event.shiftKey || state.modifiers.shift;
+
           if (additive) {
             applySelectionFromClick(object.id, true);
             clearPointSelection();
@@ -1456,12 +2058,20 @@ function renderObjects() {
         element.addEventListener("dblclick", (event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (isLayerLocked(object.layerId)) {
+            setStatus(`${getLayerName(object.layerId)} 已锁定，不能进入 ${object.name} 的编辑模式`, true);
+            return;
+          }
           enterEditMode([object.id], `已进入编辑模式：${object.name}`);
         });
 
         element.addEventListener("contextmenu", (event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (isLayerLocked(object.layerId)) {
+            setStatus(`${getLayerName(object.layerId)} 已锁定，不能打开 ${object.name} 的编辑菜单`, true);
+            return;
+          }
           if (state.activeTool !== "edit") {
             setStatus("请先双击对象进入编辑模式，再右键使用菜单", true);
             return;
@@ -1477,11 +2087,15 @@ function renderObjects() {
           showContextMenu(menuX, menuY, object.id, getSvgPoint(event));
         });
 
+
         shapeGroup.appendChild(element);
 
         if (singleSelectedId === object.id && layerState.visible) {
           const center = computeCenter(object.points);
-          const badgeText = `${object.name} · 高度 ${object.height}`;
+          const badgeText = object.type === "river"
+            ? `${object.name} · 宽度 ${formatRiverWidthValue(getRiverWidthValue(object))} · 高度 ${formatHeightValue(object.height)}`
+            : `${object.name} · 高度 ${formatHeightValue(object.height)}`;
+
           const badgeWidth = Math.max(120, badgeText.length * 9.4);
           const labelGroup = createSvgElement("g", { "pointer-events": "none" });
           labelGroup.appendChild(createSvgElement("rect", {
@@ -1517,21 +2131,129 @@ function getSelectedTypeSummary(objects) {
   return Array.from(new Set(objects.map((item) => TYPE_META[item.type].name))).join("、");
 }
 
+function clampHeightValue(value) {
+  return clamp(Math.round(Number(value) || 0), 0, HEIGHT_SLIDER_MAX);
+}
+
+function clampRiverWidthValue(value) {
+  const numeric = Number(value);
+  const normalized = Number.isFinite(numeric) ? Math.round(numeric * 10) / 10 : DEFAULT_RIVER_WIDTH;
+  return clamp(normalized, MIN_RIVER_WIDTH, MAX_RIVER_WIDTH);
+}
+
+function getRiverWidthValue(object) {
+  return clampRiverWidthValue(object?.width ?? DEFAULT_RIVER_WIDTH);
+}
+
+function formatHeightValue(value) {
+  return `${clampHeightValue(value).toLocaleString("en-US")}m`;
+}
+
+function formatRiverWidthValue(value) {
+  const width = clampRiverWidthValue(value);
+  return `${Number.isInteger(width) ? width.toFixed(0) : width.toFixed(1).replace(/\.0$/, "")}m`;
+}
+
+function getObjectMetricText(object) {
+  if (!object) {
+    return "";
+  }
+  const parts = [TYPE_META[object.type].name];
+  if (object.type === "river") {
+    parts.push(`宽度 ${formatRiverWidthValue(getRiverWidthValue(object))}`);
+  }
+  parts.push(`高度 ${formatHeightValue(object.height)}`);
+  return parts.join(" · ");
+}
+
+function getRiverWidthFieldMarkup({ id, label, value, displayText = null, extraClass = "" }) {
+  return `
+    <div class="property-field${extraClass ? ` ${extraClass}` : ""}">
+      <label for="${id}">${label}</label>
+      <input id="${id}" type="number" min="${MIN_RIVER_WIDTH}" max="${MAX_RIVER_WIDTH}" step="0.5" value="${clampRiverWidthValue(value)}" />
+      <div class="badge-line" data-river-width-value-for="${id}">${displayText || formatRiverWidthValue(value)}</div>
+    </div>
+  `;
+}
+
+function syncRiverWidthFieldPresentation(inputEl, customText = null) {
+  if (!inputEl) {
+    return;
+  }
+  const valueEl = document.querySelector(`[data-river-width-value-for="${inputEl.id}"]`);
+  if (valueEl) {
+    valueEl.textContent = customText || formatRiverWidthValue(inputEl.value);
+  }
+}
+
+function applyRiverWidthToObjects(targetObjects, nextValue) {
+  const width = clampRiverWidthValue(nextValue);
+  targetObjects.filter((object) => object?.type === "river").forEach((object) => {
+    object.width = width;
+  });
+  return width;
+}
+
+function getHeightSliderFieldMarkup({ id, label, value, displayText = null, extraClass = "" }) {
+
+  return `
+    <div class="property-field height-slider-field${extraClass ? ` ${extraClass}` : ""}">
+      <div class="height-slider-head">
+        <label for="${id}">${label}</label>
+        <span class="height-slider-value" data-height-value-for="${id}">${displayText || formatHeightValue(value)}</span>
+      </div>
+      <input id="${id}" class="design-slider height-slider-input" type="range" min="0" max="${HEIGHT_SLIDER_MAX}" step="1" value="${clampHeightValue(value)}" />
+    </div>
+  `;
+}
+
+function syncHeightSliderPresentation(inputEl, customText = null) {
+  if (!inputEl) {
+    return;
+  }
+  const min = Number(inputEl.min) || 0;
+  const max = Number(inputEl.max) || 100;
+  const value = Number(inputEl.value) || min;
+  const percent = max <= min ? 0 : clamp(((value - min) / (max - min)) * 100, 0, 100);
+  inputEl.style.setProperty("--slider-fill", `${percent}%`);
+  const valueEl = document.querySelector(`[data-height-value-for="${inputEl.id}"]`);
+  if (valueEl) {
+    valueEl.textContent = customText || formatHeightValue(value);
+  }
+}
+
+function applyHeightValueToObjects(targetObjects, nextValue) {
+  const height = clampHeightValue(nextValue);
+  targetObjects.forEach((object) => {
+    object.height = height;
+  });
+  return height;
+}
+
 function renderDefaultPropertyPanel() {
+
   propertyPanel.innerHTML = `
-    <div class="property-empty">
-      <strong>当前没有选中对象。</strong><br />
-      当前工具：<strong>${TYPE_META[state.activeTool].name}</strong><br />
-      编辑模式当前变换：<strong>${TRANSFORM_META[state.transformMode].hotkey} ${TRANSFORM_META[state.transformMode].name}</strong><br />
-      新对象默认高度：<strong>${state.draftDefaults.height}</strong>
-    </div>
-    <div class="property-field" style="margin-top: 14px;">
-      <label for="defaultHeightInput">新对象默认高度</label>
-      <input id="defaultHeightInput" type="number" min="0" step="1" value="${state.draftDefaults.height}" />
-    </div>
-    <div class="badge-line">提示：Alt + 鼠标中键平移场景；Q 框选地图对象或外部参考图。</div>
-    <div class="badge-line" style="margin-top: 10px;">提示：按住 Alt 时绝对不会编辑顶点。</div>
-    <div class="badge-line" style="margin-top: 10px;">提示：Alt + E 合并多选的同类型地图对象；Alt + G 处理外部参考图分组。</div>
+    <details id="propertySummaryFold" class="property-fold" ${propertyPanelFoldState.summary ? "open" : ""}>
+      <summary>当前状态</summary>
+      <div class="property-fold-content">
+        <div class="property-empty property-empty-compact">
+          <strong>当前没有选中对象。</strong><br />
+          当前工具：<strong>${TYPE_META[state.activeTool].name}</strong><br />
+          新对象默认高度：<strong id="defaultHeightPreview">${formatHeightValue(state.draftDefaults.height)}</strong>
+
+        </div>
+      </div>
+    </details>
+    ${getHeightSliderFieldMarkup({ id: "defaultHeightInput", label: "新对象默认高度", value: state.draftDefaults.height, extraClass: "property-field-spacious" })}
+
+    <details id="propertyTipsFold" class="property-fold" ${propertyPanelFoldState.tips ? "open" : ""}>
+      <summary>操作提示</summary>
+      <div class="property-fold-content property-tip-list">
+        <div class="badge-line">提示：Alt + 鼠标中键平移场景；Q 框选地图对象或外部参考图。</div>
+        <div class="badge-line">提示：按住 Alt 时绝对不会编辑顶点。</div>
+        <div class="badge-line">提示：Alt + E 合并多选的同类型地图对象；Alt + G 处理外部参考图分组。</div>
+      </div>
+    </details>
     ${state.mapBackground.dataUrl ? `
     <div style="margin-top: 14px; border-top: 1px solid rgba(0,0,0,0.08); padding-top: 12px;">
       <div class="property-field">
@@ -1544,12 +2266,39 @@ function renderDefaultPropertyPanel() {
     ` : ""}
   `;
 
-  document.getElementById("defaultHeightInput")?.addEventListener("change", (event) => {
-    state.draftDefaults.height = Math.max(0, Number(event.target.value) || 0);
-    renderPropertyPanel();
+  document.getElementById("propertySummaryFold")?.addEventListener("toggle", (event) => {
+    propertyPanelFoldState.summary = event.currentTarget.open;
+  });
+  document.getElementById("propertyTipsFold")?.addEventListener("toggle", (event) => {
+    propertyPanelFoldState.tips = event.currentTarget.open;
+  });
+
+  const defaultHeightInput = document.getElementById("defaultHeightInput");
+  const defaultHeightPreview = document.getElementById("defaultHeightPreview");
+  syncHeightSliderPresentation(defaultHeightInput);
+
+  defaultHeightInput?.addEventListener("input", (event) => {
+    const nextValue = clampHeightValue(event.target.value);
+    state.draftDefaults.height = nextValue;
+    event.target.value = String(nextValue);
+    syncHeightSliderPresentation(event.target);
+    if (defaultHeightPreview) {
+      defaultHeightPreview.textContent = formatHeightValue(nextValue);
+    }
+  });
+
+  defaultHeightInput?.addEventListener("change", (event) => {
+    const nextValue = clampHeightValue(event.target.value);
+    state.draftDefaults.height = nextValue;
+    event.target.value = String(nextValue);
+    syncHeightSliderPresentation(event.target);
+    if (defaultHeightPreview) {
+      defaultHeightPreview.textContent = formatHeightValue(nextValue);
+    }
   });
 
   const opacityInput = document.getElementById("mapBackgroundOpacityInput");
+
   opacityInput?.addEventListener("input", (event) => {
     state.mapBackground.opacity = Number(event.target.value);
     renderMapBackground();
@@ -1746,60 +2495,71 @@ function renderPropertyPanel() {
 
   const selectedObjects = getSelectedObjects();
   const selectedPointCount = state.selectedPointKeys.length;
-  const transformMeta = TRANSFORM_META[state.transformMode];
 
   if (!selectedObjects.length) {
+
     renderDefaultPropertyPanel();
     return;
   }
 
   if (selectedObjects.length > 1) {
-    const previewColor = selectedObjects[0].color;
     const previewHeight = selectedObjects[0].height;
+    const sameHeight = selectedObjects.every((object) => Math.abs((Number(object.height) || 0) - (Number(previewHeight) || 0)) < 0.001);
+    const allRivers = selectedObjects.every((object) => object.type === "river");
+    const previewRiverWidth = allRivers ? getRiverWidthValue(selectedObjects[0]) : DEFAULT_RIVER_WIDTH;
+    const sameRiverWidth = allRivers ? selectedObjects.every((object) => Math.abs(getRiverWidthValue(object) - previewRiverWidth) < 0.001) : false;
     propertyPanel.innerHTML = `
       <div class="property-empty">
         <strong>当前已选中 ${selectedObjects.length} 个对象。</strong><br />
         类型：<strong>${getSelectedTypeSummary(selectedObjects)}</strong><br />
-        当前变换模式：<strong>${transformMeta.hotkey} ${transformMeta.name}</strong><br />
         ${selectedPointCount ? `当前还选中了 <strong>${selectedPointCount}</strong> 个点。<br />` : ""}
-        可批量调整颜色和高度，或直接拖拽执行移动 / 旋转 / 缩放。
+
+        可批量调整${allRivers ? "宽度和" : ""}高度，或直接拖拽执行移动 / 旋转 / 缩放。
       </div>
-      <div class="property-grid" style="margin-top: 14px;">
-        <div class="property-field">
-          <label for="bulkHeightInput">批量高度</label>
-          <input id="bulkHeightInput" type="number" min="0" step="1" value="${previewHeight}" />
-        </div>
-        <div class="property-field">
-          <label for="bulkColorInput">批量颜色</label>
-          <input id="bulkColorInput" type="color" value="${previewColor}" />
-        </div>
-      </div>
+      ${allRivers ? getRiverWidthFieldMarkup({ id: "bulkRiverWidthInput", label: "批量河流宽度", value: previewRiverWidth, displayText: sameRiverWidth ? formatRiverWidthValue(previewRiverWidth) : "多值", extraClass: "property-field-spacious" }) : ""}
+      ${getHeightSliderFieldMarkup({ id: "bulkHeightInput", label: "批量高度", value: previewHeight, displayText: sameHeight ? formatHeightValue(previewHeight) : "多值", extraClass: allRivers ? "" : "property-field-spacious" })}
       <button id="mergeSelectionBtn" class="ghost-btn" ${selectedObjects.every((o) => o.type === selectedObjects[0].type) ? "" : "disabled"}>合并选中对象 (Alt+E)</button>
       <button id="deleteSelectionBtn" class="danger-btn">删除选中对象</button>
     `;
 
-    document.getElementById("bulkHeightInput")?.addEventListener("change", (event) => {
-      const nextValue = Math.max(0, Number(event.target.value) || 0);
-      selectedObjects.forEach((object) => {
-        object.height = nextValue;
-      });
+    const bulkRiverWidthInput = document.getElementById("bulkRiverWidthInput");
+    syncRiverWidthFieldPresentation(bulkRiverWidthInput, allRivers ? (sameRiverWidth ? formatRiverWidthValue(previewRiverWidth) : "多值") : null);
+    bulkRiverWidthInput?.addEventListener("input", (event) => {
+      const nextValue = applyRiverWidthToObjects(selectedObjects, event.target.value);
+      event.target.value = String(nextValue);
+      syncRiverWidthFieldPresentation(event.target);
+      renderObjects();
+      renderOverlay();
+      notify3DPreview();
+    });
+    bulkRiverWidthInput?.addEventListener("change", (event) => {
+      const nextValue = applyRiverWidthToObjects(selectedObjects, event.target.value);
+      event.target.value = String(nextValue);
+      syncRiverWidthFieldPresentation(event.target);
+      pushHistory();
+      renderAll();
+      setStatus(`已批量更新 ${selectedObjects.length} 条河流的宽度`, true);
+    });
+
+    const bulkHeightInput = document.getElementById("bulkHeightInput");
+    syncHeightSliderPresentation(bulkHeightInput, sameHeight ? formatHeightValue(previewHeight) : "多值");
+
+    bulkHeightInput?.addEventListener("input", (event) => {
+      const nextValue = applyHeightValueToObjects(selectedObjects, event.target.value);
+      event.target.value = String(nextValue);
+      syncHeightSliderPresentation(event.target);
+      renderObjects();
+      renderOverlay();
+      notify3DPreview();
+    });
+
+    bulkHeightInput?.addEventListener("change", (event) => {
+      const nextValue = applyHeightValueToObjects(selectedObjects, event.target.value);
+      event.target.value = String(nextValue);
+      syncHeightSliderPresentation(event.target);
       pushHistory();
       renderAll();
       setStatus(`已批量更新 ${selectedObjects.length} 个对象的高度`, true);
-    });
-
-    document.getElementById("bulkColorInput")?.addEventListener("input", (event) => {
-      selectedObjects.forEach((object) => {
-        object.color = event.target.value;
-      });
-      renderObjects();
-      renderOverlay();
-    });
-
-    document.getElementById("bulkColorInput")?.addEventListener("change", () => {
-      pushHistory();
-      renderAll();
-      setStatus(`已批量更新 ${selectedObjects.length} 个对象的颜色`, true);
     });
 
     document.getElementById("mergeSelectionBtn")?.addEventListener("click", mergeSelectedObjects);
@@ -1807,94 +2567,97 @@ function renderPropertyPanel() {
     return;
   }
 
+
+
   const selected = selectedObjects[0];
   propertyPanel.innerHTML = `
-    <div class="property-field">
-      <label for="propName">对象名称</label>
-      <input id="propName" type="text" value="${escapeHtml(selected.name)}" />
-    </div>
     <div class="property-grid">
       <div class="property-field">
         <label>类型</label>
         <div class="badge-line">${TYPE_META[selected.type].name}</div>
       </div>
       <div class="property-field">
-        <label>所在图层</label>
-        <div class="badge-line">${getLayerName(selected.layerId)}</div>
-      </div>
-    </div>
-    <div class="property-grid">
-      <div class="property-field">
-        <label for="propHeight">高度</label>
-        <input id="propHeight" type="number" min="0" step="1" value="${selected.height}" />
-      </div>
-      <div class="property-field">
-        <label for="propColor">颜色</label>
-        <input id="propColor" type="color" value="${selected.color}" />
-      </div>
-    </div>
-    <div class="property-grid">
-      <div class="property-field">
-        <label>顶点数量</label>
-        <div class="badge-line">${selected.points.length} 个</div>
-      </div>
-      <div class="property-field">
-        <label>当前变换</label>
-        <div class="badge-line">${transformMeta.hotkey} ${transformMeta.name}</div>
-      </div>
-    </div>
-    <div class="property-grid">
-      <div class="property-field">
         <label>对象编号</label>
         <div class="badge-line">${selected.id}</div>
       </div>
-      <div class="property-field">
-        <label>当前选中点</label>
-        <div class="badge-line">${selectedPointCount} 个</div>
-      </div>
+    </div>
+    ${selected.type === "river" ? getRiverWidthFieldMarkup({ id: "propRiverWidth", label: "河流宽度", value: getRiverWidthValue(selected), extraClass: "property-field-spacious" }) : ""}
+    ${getHeightSliderFieldMarkup({ id: "propHeight", label: "高度", value: selected.height, extraClass: selected.type === "river" ? "" : "property-field-spacious" })}
+    <div class="property-field">
+      <label>当前选中点</label>
+      <div class="badge-line">${selectedPointCount} 个</div>
     </div>
     <button id="deletePointBtn" class="ghost-btn" ${selectedPointCount ? "" : "disabled"}>删除选中点</button>
     <button id="deleteObjectBtn" class="danger-btn" style="margin-top: 10px;">删除选中对象</button>
   `;
 
-  document.getElementById("propName")?.addEventListener("change", (event) => {
-    selected.name = event.target.value.trim() || selected.name;
-    pushHistory();
-    renderAll();
-  });
-
-  document.getElementById("propHeight")?.addEventListener("change", (event) => {
-    selected.height = Math.max(0, Number(event.target.value) || 0);
-    pushHistory();
-    renderAll();
-  });
-
-  document.getElementById("propColor")?.addEventListener("input", (event) => {
-    selected.color = event.target.value;
+  const propRiverWidth = document.getElementById("propRiverWidth");
+  syncRiverWidthFieldPresentation(propRiverWidth);
+  propRiverWidth?.addEventListener("input", (event) => {
+    selected.width = clampRiverWidthValue(event.target.value);
+    event.target.value = String(selected.width);
+    syncRiverWidthFieldPresentation(event.target);
     renderObjects();
     renderOverlay();
+    notify3DPreview();
+  });
+  propRiverWidth?.addEventListener("change", (event) => {
+    selected.width = clampRiverWidthValue(event.target.value);
+    event.target.value = String(selected.width);
+    syncRiverWidthFieldPresentation(event.target);
+    pushHistory();
+    renderAll();
+    setStatus(`已更新 ${selected.name} 的宽度`, true);
   });
 
-  document.getElementById("propColor")?.addEventListener("change", () => {
+  const propHeightInput = document.getElementById("propHeight");
+
+  syncHeightSliderPresentation(propHeightInput);
+
+  propHeightInput?.addEventListener("input", (event) => {
+    selected.height = clampHeightValue(event.target.value);
+    event.target.value = String(selected.height);
+    syncHeightSliderPresentation(event.target);
+    renderObjects();
+    renderOverlay();
+    notify3DPreview();
+  });
+
+  propHeightInput?.addEventListener("change", (event) => {
+    selected.height = clampHeightValue(event.target.value);
+    event.target.value = String(selected.height);
+    syncHeightSliderPresentation(event.target);
     pushHistory();
     renderAll();
   });
 
+
   document.getElementById("deletePointBtn")?.addEventListener("click", deleteSelectedPoints);
+
   document.getElementById("deleteObjectBtn")?.addEventListener("click", deleteSelectedObjects);
 }
 
-function createLayerObjectButton(label, metaText, active, onClick, extraClass = "") {
+function createLayerObjectButton(label, metaText, active, onClick, extraClass = "", options = {}) {
+  const { locked = false, title = label, onDoubleClick = null } = options;
   const item = document.createElement("button");
-  item.className = `object-item${active ? " active" : ""}${extraClass ? ` ${extraClass}` : ""}`;
+  item.className = `object-item${active ? " active" : ""}${extraClass ? ` ${extraClass}` : ""}${locked ? " locked" : ""}`;
   item.type = "button";
+  item.title = title || label;
   item.textContent = label;
   const meta = document.createElement("small");
   meta.textContent = metaText;
   item.appendChild(meta);
   item.addEventListener("click", onClick);
+  if (onDoubleClick) {
+    item.addEventListener("dblclick", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      onDoubleClick(event);
+    });
+  }
   return item;
 }
+
 
 function renderExternalLayerSection() {
   const wrapper = document.createElement("div");
@@ -2089,11 +2852,28 @@ function renderLayerPanel() {
     const count = document.createElement("span");
     count.className = "layer-count";
     count.textContent = `${objects.length} 个对象`;
-    row.append(leftGroup, count);
+
+    const rightGroup = document.createElement("div");
+    rightGroup.className = "layer-side-actions";
+
+    const lockBtn = document.createElement("button");
+    lockBtn.type = "button";
+    lockBtn.className = `layer-lock-btn${layerState.locked ? " locked" : ""}`;
+    lockBtn.textContent = layerState.locked ? "🔒" : "🔓";
+    lockBtn.title = layerState.locked ? `解锁${layerState.name}` : `锁定${layerState.name}`;
+    lockBtn.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleLayerLock(layerState.id);
+    });
+
+    rightGroup.append(count, lockBtn);
+    row.append(leftGroup, rightGroup);
     wrapper.appendChild(row);
 
     const list = document.createElement("div");
     list.className = "object-list";
+
     if (!objects.length) {
       const empty = document.createElement("div");
       empty.className = "empty-text";
@@ -2107,15 +2887,26 @@ function renderLayerPanel() {
         `${TYPE_META[object.type].name} · 高度 ${object.height}`,
         isSelected(object.id),
         (event) => {
+          if (isLayerLocked(object.layerId)) {
+            setStatus(`${getLayerName(object.layerId)} 已锁定，不能选中 ${object.name}`, true);
+            return;
+          }
           const additive = event.shiftKey || state.modifiers.shift;
           state.activeTool = "edit";
           applySelectionFromClick(object.id, additive);
           clearPointSelection();
           renderAll();
           setStatus(additive ? getSelectionSummary() : `已进入编辑模式：${object.name}`, true);
+        },
+        "",
+        {
+          locked: layerState.locked,
+          title: layerState.locked ? `${layerState.name} 已锁定` : object.name,
+          onDoubleClick: () => renameObjectFromLayerPanel(object.id),
         }
       ));
     });
+
 
     wrapper.appendChild(list);
     layerPanel.appendChild(wrapper);
@@ -2152,12 +2943,16 @@ function renderAll({ preserveView = false } = {}) {
   renderSceneOverlay();
   renderPanels();
   updateToolButtons();
+  syncInteractionUiState();
   undoBtn.disabled = state.history.length <= 1;
+
   if (artLibPanel && artLibPanel.style.display !== "none") {
     renderArtLibPanel();
   }
   ensureInitialViewport();
+  notify3DPreview();
 }
+
 
 function enterEditMode(targetIds = state.selectedObjectIds, statusMessage) {
   state.activeTool = "edit";
@@ -2185,10 +2980,21 @@ function setActiveTool(tool, clearDraft = true) {
 }
 
 function setTransformMode(mode) {
+  if (!TRANSFORM_META[mode]) {
+    return;
+  }
+  if (state.activeTool !== "edit") {
+    state.activeTool = "edit";
+    state.draft.points = [];
+    state.draft.cursor = null;
+    clearExternalSelection();
+    clearPointSelection();
+  }
   state.transformMode = mode;
   renderAll();
   setStatus(`编辑模式已切换为：${TRANSFORM_META[mode].name}`, true);
 }
+
 
 function finalizeDrawing() {
   if (!state.draft.points.length || state.activeTool === "edit") {
@@ -2209,8 +3015,10 @@ function finalizeDrawing() {
     layerId: toolMeta.layerId,
     color: state.layers[toolMeta.layerId]?.color || toolMeta.color,
     height: state.draftDefaults.height,
+    ...(state.activeTool === "river" ? { width: DEFAULT_RIVER_WIDTH } : {}),
     points: deepClone(state.draft.points),
   };
+
 
   state.layers[object.layerId].visible = true;
   state.objects.push(object);
@@ -2234,6 +3042,36 @@ function cancelDraft() {
   setStatus("已取消当前绘制", true);
 }
 
+function duplicateSelectedObjects() {
+  const selectedObjects = getSelectedObjects();
+  if (!selectedObjects.length) {
+    return;
+  }
+
+  const offsetStep = 24;
+  const duplicates = selectedObjects.map((source) => {
+    const clone = deepClone(source);
+    clone.id = makeId("obj", objectSeed++);
+    clone.name = `${source.name} 副本`;
+    clone.points = source.points.map((point) => roundPoint(clampPoint({
+      x: point.x + offsetStep,
+      y: point.y + offsetStep,
+    })));
+    syncSubPathsFromPoints(clone);
+    if (state.layers[clone.layerId]) {
+      state.layers[clone.layerId].visible = true;
+    }
+    return clone;
+  });
+
+  state.objects.push(...duplicates);
+  setSelectedIds(duplicates.map((item) => item.id));
+  clearPointSelection();
+  pushHistory();
+  renderAll();
+  setStatus(selectedObjects.length > 1 ? `已复制 ${selectedObjects.length} 个对象` : `已复制 ${duplicates[0].name}`, true);
+}
+
 function deleteSelectedObjects() {
   const selectedObjects = getSelectedObjects();
   if (!selectedObjects.length) {
@@ -2248,6 +3086,7 @@ function deleteSelectedObjects() {
 }
 
 function deleteSelectedExternalRefs() {
+
   const selectedRefs = getSelectedExternalRefs();
   if (!selectedRefs.length) {
     return;
@@ -2344,6 +3183,12 @@ function mergeSelectedObjects() {
     setStatus("至少需要选中 2 个对象才能合并", true);
     return;
   }
+  const lockedNames = getLockedObjectNames(selectedObjects);
+  if (lockedNames.length) {
+    setStatus(`${lockedNames.join("、")} 所在图层已锁定，不能合并`, true);
+    return;
+  }
+
   const primaryType = selectedObjects[0].type;
   if (!selectedObjects.every((obj) => obj.type === primaryType)) {
     setStatus("只能合并相同类型的对象", true);
@@ -2551,7 +3396,8 @@ function applySettings() {
 
 function setCanvasZoom(nextZoom, focusClientX, focusClientY) {
   const previousZoom = state.view.zoom;
-  const clampedZoom = clamp(nextZoom, 0.35, 4);
+  const clampedZoom = clamp(nextZoom, MIN_CANVAS_ZOOM, MAX_CANVAS_ZOOM);
+
   if (Math.abs(clampedZoom - previousZoom) < 0.001) {
     return;
   }
@@ -2604,15 +3450,10 @@ function exportScene() {
     objects: state.objects,
   };
 
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `地图关卡-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
-  link.click();
-  URL.revokeObjectURL(url);
+  triggerJsonDownload(payload, `地图关卡-${getFileTimestamp()}.json`);
   setStatus("JSON 已导出", true);
 }
+
 
 function collectSelectedObjectPoints() {
   return getSelectedObjects().flatMap((object) => object.points);
@@ -2627,16 +3468,21 @@ function startObjectTransform(event) {
   const startPoint = getSvgPoint(event);
   const center = computeCenter(collectSelectedObjectPoints());
   const initialObjects = Object.fromEntries(selectedObjects.map((object) => [object.id, deepClone(object.points)]));
+  const initialHeights = Object.fromEntries(selectedObjects.map((object) => [object.id, clampHeightValue(object.height)]));
   pointerState = {
     type: `${state.transformMode}-objects`,
     startPoint,
     center,
     initialObjects,
+    initialHeights,
     initialAngle: Math.atan2(startPoint.y - center.y, startPoint.x - center.x),
     initialDistance: Math.max(pointDistance(startPoint, center), 1),
     moved: false,
   };
+  syncInteractionUiState();
 }
+
+
 
 function startPointMove(event) {
   if (!state.selectedPointKeys.length) {
@@ -2842,10 +3688,22 @@ function applyObjectTransform(currentPoint) {
     return;
   }
 
+  if (pointerState.type === "height-scale-objects") {
+    const deltaY = pointerState.startPoint.y - currentPoint.y;
+    const heightScale = clampTransformScale(1 + deltaY / 180);
+    selectedObjects.forEach((object) => {
+      const originalHeight = pointerState.initialHeights?.[object.id] ?? clampHeightValue(object.height);
+      object.height = clampHeightValue(originalHeight * heightScale);
+    });
+    pointerState.moved = pointerState.moved || Math.abs(heightScale - 1) > 0.002;
+    return;
+  }
+
   if (pointerState.type === "scale-objects") {
     const currentDistance = Math.max(pointDistance(currentPoint, pointerState.center), 1);
-    const scale = clamp(currentDistance / pointerState.initialDistance, 0.15, 8);
+    const scale = clampTransformScale(currentDistance / pointerState.initialDistance);
     selectedObjects.forEach((object) => {
+
       const originalPoints = pointerState.initialObjects[object.id] || object.points;
       object.points = originalPoints.map((point) => scalePoint(point, pointerState.center, scale));
       syncSubPathsFromPoints(object);
@@ -2853,6 +3711,7 @@ function applyObjectTransform(currentPoint) {
     pointerState.moved = pointerState.moved || Math.abs(scale - 1) > 0.002;
   }
 }
+
 
 function applyExternalTransform(currentPoint) {
   if (!pointerState) {
@@ -2877,16 +3736,17 @@ function applyExternalTransform(currentPoint) {
 
   if (pointerState.type === "scale-external") {
     const currentDistance = Math.max(pointDistance(currentPoint, pointerState.anchor), 1);
-    const scale = clamp(currentDistance / pointerState.initialDistance, pointerState.minScale || 0.08, 8);
+    const scale = clampTransformScale(currentDistance / pointerState.initialDistance, pointerState.minScale || MIN_EXTERNAL_RESIZE_SCALE, MAX_TRANSFORM_SCALE);
     selectedRefs.forEach((ref) => {
       const initial = pointerState.initialRefs[ref.id];
-      ref.width = Number((initial.width * scale).toFixed(2));
-      ref.height = Number((initial.height * scale).toFixed(2));
+      ref.width = Number((Math.max(initial.width, EXTERNAL_REF_MIN_SIZE) * scale).toFixed(2));
+      ref.height = Number((Math.max(initial.height, EXTERNAL_REF_MIN_SIZE) * scale).toFixed(2));
       ref.x = Number((pointerState.anchor.x + (initial.x - pointerState.anchor.x) * scale).toFixed(2));
       ref.y = Number((pointerState.anchor.y + (initial.y - pointerState.anchor.y) * scale).toFixed(2));
     });
     pointerState.moved = pointerState.moved || Math.abs(scale - 1) > 0.002;
   }
+
 }
 
 
@@ -2979,10 +3839,12 @@ function finishPointerInteraction() {
       "move-objects": "对象已移动",
       "rotate-objects": "对象已旋转",
       "scale-objects": "对象已缩放",
+      "height-scale-objects": "对象高度已调整",
       "move-points": "对象顶点已更新",
       "move-external": "外部参考图已移动",
       "scale-external": "外部参考图已缩放",
     };
+
     setStatus(messageMap[type] || "编辑已更新", true);
   }
 
@@ -3141,12 +4003,19 @@ function handleEditorPointerDown(event) {
     return;
   }
 
+  const drawingLayerId = TYPE_META[state.activeTool]?.layerId;
+  if (drawingLayerId && isLayerLocked(drawingLayerId)) {
+    setStatus(`${getLayerName(drawingLayerId)} 已锁定，不能开始绘制`, true);
+    return;
+  }
+
   if (!insideMap) {
     setStatus("请在绘制区域内开始绘制", true);
     return;
   }
 
   event.preventDefault();
+
   const point = clampPoint(sceneToMapPoint(scenePoint));
   state.draft.points = [point];
   state.draft.cursor = point;
@@ -3227,7 +4096,12 @@ function handleGlobalPointerMove(event) {
   applyObjectTransform(getSvgPoint(event));
   renderObjects();
   renderOverlay();
+  if (pointerState.type === "height-scale-objects") {
+    renderPanels();
+    notify3DPreview();
+  }
 }
+
 
 function isTextInputLike(target) {
   return target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target?.isContentEditable;
@@ -3402,11 +4276,25 @@ function attachEvents() {
       return;
     }
 
+    if (event.key === "Tab") {
+      event.preventDefault();
+      toggleViewModeByTab();
+      return;
+    }
+
     if (isTextInputLike(event.target)) {
       return;
     }
 
+
     const lowerKey = event.key.toLowerCase();
+    const toolHotkey = TOOL_HOTKEY_MAP[event.code];
+
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && toolHotkey) {
+      event.preventDefault();
+      setActiveTool(toolHotkey, true);
+      return;
+    }
 
     if (state.activeTool === "edit" && lowerKey === "g" && (event.altKey || state.modifiers.alt) && state.selectedExternalRefIds.length) {
       event.preventDefault();
@@ -3420,12 +4308,21 @@ function attachEvents() {
       return;
     }
 
-    if (state.activeTool === "edit" && ["w", "e", "r"].includes(lowerKey)) {
+    if (state.activeTool === "edit" && lowerKey === "d" && !event.ctrlKey && !event.metaKey && !event.altKey && state.selectedObjectIds.length) {
       event.preventDefault();
-      const modeMap = { w: "move", e: "rotate", r: "scale" };
+      duplicateSelectedObjects();
+      return;
+    }
+
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && ["w", "e", "r", "t"].includes(lowerKey)) {
+      event.preventDefault();
+      const modeMap = { w: "move", e: "rotate", r: "scale", t: "height-scale" };
       setTransformMode(modeMap[lowerKey]);
       return;
     }
+
+
+
 
     if (lowerKey === "f") {
       event.preventDefault();
@@ -3477,8 +4374,37 @@ function attachEvents() {
 
   undoBtn.addEventListener("click", undo);
   exportBtn.addEventListener("click", exportScene);
+  saveProjectBtn?.addEventListener("click", saveProjectFile);
+  openProjectBtn?.addEventListener("click", () => {
+    projectFileInput?.click();
+    closeFileMenu();
+  });
+  exportSceneMenuBtn?.addEventListener("click", () => {
+    exportScene();
+    closeFileMenu();
+  });
+  projectFileInput?.addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+    try {
+      await openProjectFile(file);
+    } catch (error) {
+      console.error(error);
+      closeFileMenu();
+      setStatus("打开工程失败：文件格式不正确", true);
+    }
+    projectFileInput.value = "";
+  });
+  document.addEventListener("click", (event) => {
+    if (fileMenuToggle?.open && !fileMenuToggle.contains(event.target)) {
+      closeFileMenu();
+    }
+  });
   finishDrawBtn.addEventListener("click", finalizeDrawing);
   applySettingsBtn.addEventListener("click", applySettings);
+
 
   importMapBackgroundBtn.addEventListener("click", () => {
     mapBackgroundInput.click();
@@ -3569,7 +4495,9 @@ function seedDemoObjects() {
       layerId: "water",
       color: "#2496f2",
       height: 40,
+      width: DEFAULT_RIVER_WIDTH,
       points: [
+
         { x: 930, y: 60 },
         { x: 1010, y: 140 },
         { x: 980, y: 240 },
@@ -3716,7 +4644,9 @@ function placeArtElement(artItem, dropX, dropY) {
     layerId: toolMeta.layerId,
     color: state.layers[toolMeta.layerId]?.color || toolMeta.color,
     height: state.draftDefaults.height,
+    ...(targetType === "river" ? { width: DEFAULT_RIVER_WIDTH } : {}),
     points: newPoints,
+
   };
 
 
@@ -3976,8 +4906,17 @@ function init() {
   attachEvents();
   attachArtLibEvents();
   attachContextMenuEvents();
+
+  // 2D/3D 视图切换优先绑定，避免后续渲染异常导致按钮失效
+  if (viewMode2dBtn && viewMode3dBtn && threeViewportEl) {
+    viewMode2dBtn.addEventListener("click", () => switchViewMode("2d", { focusTarget: false }));
+    viewMode3dBtn.addEventListener("click", () => switchViewMode("3d", { focusTarget: false }));
+  }
+
+
   renderAll();
 }
+
 
 
 init();

@@ -9,14 +9,21 @@
   <body>
     <div class="app-shell">
       <header class="topbar">
-        <div class="brand-group card">
-          <div>
-            <p class="eyebrow">可直接运行 · 中文界面</p>
-            <h1>游戏关卡顶视图绘制软件</h1>
-          </div>
+        <div class="topbar-left">
+          <details id="fileMenuToggle" class="panel-toggle file-menu-toggle">
+            <summary class="menu-entry" aria-label="打开文件菜单" title="文件">文件</summary>
+
+            <section class="file-menu card">
+              <button id="saveProjectBtn" class="file-menu-item" type="button">保存当前工程</button>
+              <button id="openProjectBtn" class="file-menu-item" type="button">打开工程文件</button>
+              <button id="exportSceneMenuBtn" class="file-menu-item" type="button">导出场景 JSON</button>
+              <div class="file-menu-note">保存的是完整工程状态，后面可以继续打开并编辑。</div>
+            </section>
+          </details>
         </div>
 
         <div class="topbar-right">
+
           <details class="panel-toggle settings-toggle">
             <summary class="icon-toggle" aria-label="打开地图设置" title="地图设置">⚙</summary>
             <section class="map-settings card">
@@ -42,13 +49,16 @@
           </details>
 
           <div class="top-actions">
+            <input type="file" id="projectFileInput" accept=".json,.gf3d,.geo3d,.geoforge-project.json" style="display:none" />
             <input type="file" id="mapBackgroundInput" accept="image/*" style="display:none" />
             <input type="file" id="externalRefInput" accept="image/*" multiple style="display:none" />
-            <button id="importMapBackgroundBtn" class="ghost-btn" title="导入绘制区域内部底图">导入绘制区域底图</button>
-            <button id="importExternalRefBtn" class="ghost-btn" title="导入绘制区域之外的参考图">导入外部参考图</button>
+            <button id="importMapBackgroundBtn" class="ghost-btn" title="导入绘制区域内部底图">底图</button>
+
+            <button id="importExternalRefBtn" class="ghost-btn" title="导入绘制区域之外的参考图">参考</button>
             <button id="finishDrawBtn" class="ghost-btn">完成当前绘制</button>
-            <button id="undoBtn" class="secondary-btn">撤销</button>
+            <button id="undoBtn" class="secondary-btn" hidden>撤销</button>
             <button id="exportBtn" class="primary-btn">导出 JSON</button>
+
           </div>
         </div>
       </header>
@@ -56,15 +66,16 @@
       <main class="workspace-layout">
         <aside class="toolbar card">
           <button class="tool-btn active" data-tool="edit">编辑</button>
-          <button class="tool-btn" data-tool="land">大陆</button>
-          <button class="tool-btn" data-tool="mountain">山体</button>
-          <button class="tool-btn" data-tool="river">河流</button>
-          <button class="tool-btn" data-tool="lake">湖泊</button>
-          <button class="tool-btn" data-tool="route">路线</button>
-          <hr style="border: none; border-top: 1px solid rgba(255,255,255,0.12); margin: 6px 0;" />
+          <button class="tool-btn" data-tool="land" title="快捷键 1">大陆</button>
+          <button class="tool-btn" data-tool="mountain" title="快捷键 2">山体</button>
+          <button class="tool-btn" data-tool="river" title="快捷键 3">河流</button>
+          <button class="tool-btn" data-tool="lake" title="快捷键 4">湖泊</button>
+          <button class="tool-btn" data-tool="route" title="快捷键 5">路线</button>
+          <hr class="toolbar-divider" />
           <button id="toggleArtPanelBtn" class="tool-btn" title="展开/收起元素库面板">元素库</button>
-          <a href="art/editor.html" class="tool-btn" style="display:block;text-align:center;text-decoration:none;font-size:12px;padding:10px 6px;" title="打开独立的元素编辑器">编辑元素</a>
+          <a href="art/editor.html" class="tool-btn tool-link-btn" title="打开独立的元素编辑器">编辑元素</a>
         </aside>
+
 
         <section class="canvas-panel card" style="position: relative;">
           <div id="artLibPanel" class="art-lib-floating-panel" style="display:none;">
@@ -87,11 +98,17 @@
               <p id="canvasMeta">1500 × 1500 · 格子大小 75</p>
             </div>
             <div class="canvas-head-actions">
+              <div class="view-mode-switch">
+                <button id="viewMode2dBtn" class="view-mode-btn active" data-view="2d">2D</button>
+                <button id="viewMode3dBtn" class="view-mode-btn" data-view="3d">3D</button>
+              </div>
               <div id="transformBar" class="transform-bar" aria-label="编辑变换模式">
                 <button class="transform-btn active" data-transform="move"><kbd>W</kbd>移动</button>
                 <button class="transform-btn" data-transform="rotate"><kbd>E</kbd>旋转</button>
                 <button class="transform-btn" data-transform="scale"><kbd>R</kbd>缩放</button>
+                <button class="transform-btn" data-transform="height-scale"><kbd>T</kbd>高度</button>
               </div>
+
               <span id="statusPill" class="status-pill">当前工具：编辑</span>
               <details class="panel-toggle help-toggle-wrap">
                 <summary class="icon-toggle" aria-label="打开操作说明" title="操作说明">?</summary>
@@ -99,9 +116,11 @@
                   <p>操作说明：</p>
                   <ul>
                     <li>绘制工具只在<strong>绘制区域</strong>内生效；双击任意物体可进入<strong>编辑模式</strong>，按住左键拖拽可连续绘制。</li>
-                    <li><strong>导入绘制区域底图</strong> 只作用于地图内部；<strong>导入外部参考图</strong> 会放到绘制区外部，画布边界会随内容四向扩展。</li>
+                    <li><strong>底图</strong> 只作用于地图内部；<strong>参考</strong> 会放到绘制区外部，画布边界会随内容四向扩展。</li>
+
                     <li>编辑模式下：<strong>Shift + 单击</strong> 可多选；按 <strong>Q</strong> 拖拽可框选地图对象或外部参考图；按 <strong>Alt + G</strong> 可对外图打组 / 解组。</li>
-                    <li>地图对象继续使用 <strong>W / E / R</strong> 做移动、旋转、缩放；外部参考图支持<strong>拖动图片移动</strong>，并通过<strong>角点附近按下拖拽等比缩放</strong>。</li>
+                    <li>地图对象继续使用 <strong>W / E / R / T</strong> 做移动、旋转、缩放、高度调整；外部参考图支持<strong>拖动图片移动</strong>，并通过<strong>角点附近按下拖拽等比缩放</strong>。</li>
+
 
 
                     <li>按住 <strong>Alt + 鼠标中键</strong> 才能平移画布；鼠标滚轮会以当前鼠标位置为中心，对地图区和外部参考图整体缩放。</li>
@@ -126,6 +145,39 @@
               </g>
             </svg>
           </div>
+
+          <div id="threeViewport" class="three-viewport" style="display:none;" tabindex="0">
+            <div class="three-viewport-toolbar">
+              <div class="three-viewport-actions">
+                <button type="button" class="secondary-btn three-vp-btn" data-preset="perspective">透视</button>
+                <button type="button" class="ghost-btn three-vp-btn" data-preset="top">俯瞰</button>
+                <button type="button" class="ghost-btn three-vp-btn" data-action="focus">聚焦选中</button>
+                <button type="button" class="primary-btn three-vp-btn" data-action="export">导出 GLB</button>
+              </div>
+              <div class="three-viewport-edit">
+                <button type="button" class="ghost-btn three-vp-btn three-transform-btn active" data-3d-transform="move"><kbd>W</kbd>移动</button>
+                <button type="button" class="ghost-btn three-vp-btn three-transform-btn" data-3d-transform="rotate"><kbd>E</kbd>旋转</button>
+                <button type="button" class="ghost-btn three-vp-btn three-transform-btn" data-3d-transform="scale"><kbd>R</kbd>平面缩放</button>
+                <button type="button" class="ghost-btn three-vp-btn three-transform-btn" data-3d-transform="height-scale"><kbd>T</kbd>高度缩放</button>
+                <div class="three-height-control">
+
+                  <div class="three-height-meta-row">
+                    <label class="three-height-label" for="threeHeightInput">高度</label>
+                    <span id="threeHeightValue" class="three-height-value">120m</span>
+                  </div>
+                  <input id="threeHeightInput" class="three-height-input design-slider" type="range" min="0" max="700" step="1" value="120" />
+
+                </div>
+
+              </div>
+              <span id="threeMeta" class="three-viewport-meta">等待场景数据…</span>
+              <span class="three-viewport-hint">左键点选并拖拽对象 · 空白处左键拖拽框选 · Shift 多选 · W/E/R 切换移动/旋转/缩放 · Alt + 左键或右键旋转视角 · 中键平移 · 滚轮缩放 · Shift + WASD/QE 移动镜头 · F 聚焦</span>
+
+            </div>
+            <div id="threeCanvas" class="three-canvas-area"></div>
+            <div id="threeMessage" class="three-viewport-message">正在加载 3D 预览引擎…</div>
+          </div>
+
 
           <div id="contextMenu" class="context-menu" style="display:none;">
             <div class="context-menu-item" data-action="optimize-points">优化点数量</div>
@@ -155,21 +207,24 @@
         <aside class="sidebar">
           <section class="card panel-block">
             <div class="panel-title-row">
-              <h2>属性</h2>
-            </div>
-            <div id="propertyPanel" class="property-panel"></div>
-          </section>
-
-          <section class="card panel-block">
-            <div class="panel-title-row">
               <h2>图层与对象</h2>
             </div>
             <div id="layerPanel" class="layer-panel"></div>
           </section>
+
+          <section class="card panel-block">
+            <div class="panel-title-row">
+              <h2>属性</h2>
+            </div>
+            <div id="propertyPanel" class="property-panel"></div>
+          </section>
         </aside>
+
       </main>
     </div>
 
     <script src="app.js"></script>
+    <script src="three-preview.js"></script>
   </body>
 </html>
+
